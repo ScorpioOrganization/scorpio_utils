@@ -58,7 +58,11 @@ public:
   virtual bool is_open() const noexcept = 0;
   virtual bool is_bound() const noexcept = 0;
 
-  /// Makes the socket ready to send and receive
+  /**
+   * Makes the socket ready to send and receive.
+   * \return An error that says what is wrong (e.g. which device is missing), `ScorpioUdp::panic_message()` shows it.
+   * ScorpioUdp does not try again: `start()` returns false and the application has to create a new ScorpioUdp.
+   */
   virtual Expected<Success, std::string> open() = 0;
 
   /**

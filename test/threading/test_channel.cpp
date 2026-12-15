@@ -136,7 +136,8 @@ TEST(Channel, HighLoad) {
     });
   }
 
-  while (sender_count.load() == 0) {
+  // All of them: the receivers leave once no sender is left, and one that starts later would send to nobody
+  while (sender_count.load() != 10) {
     std::this_thread::yield();
   }
 

@@ -258,8 +258,10 @@ bool ScorpioUdp::start() {
   }
   _stop.store(false, std::memory_order_relaxed);
   SCU_LOG_INFO(_logger, "ScorpioUdp starting");
-  if (SCU_UNLIKELY(!_socket->open())) {
-    panic("Failed to open socket");
+  auto opened = _socket->open();
+  if (SCU_UNLIKELY(opened.is_err())) {
+    // Not panic(): this is the thread of the application, where nothing catches what panic() throws
+    fail("Failed to open socket: " + std::move(opened).err_value());
     return false;
   }
   _new_connections = std::make_unique<decltype(_new_connections)::element_type>();
@@ -277,7 +279,7 @@ scorpio_utils::Expected<scorpio_utils::Success, std::string> ScorpioUdp::listen(
   return _socket->bind(local_ip, port);
 }
 
-SCU_NORETURN SCU_COLD void ScorpioUdp::panic(std::string&& message) {
+SCU_COLD void ScorpioUdp::fail(std::string&& message) {
   {
     std::lock_guard lock(_panic_mutex);
     SCU_LOG_FATAL(_logger, "Panic: {}", message);
@@ -289,9 +291,13 @@ SCU_NORETURN SCU_COLD void ScorpioUdp::panic(std::string&& message) {
       _panic.store(true, std::memory_order_release);
     }
   }
-  // This runs on one of the threads, so it must not wait for the others: they may be panicking too, or destroying this
-  // object
+  // This can run on one of the threads, so it must not wait for the others: they may be panicking too, or destroying
+  // this object
   stop();
+}
+
+SCU_NORETURN SCU_COLD void ScorpioUdp::panic(std::string&& message) {
+  fail(std::move(message));
   throw PanicException();
 }
 
