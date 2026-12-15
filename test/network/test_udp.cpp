@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <unordered_set>
 #include <variant>
+#include "scorpio_utils/defer.hpp"
 #include "scorpio_utils/network/datagram_socket.hpp"
 #include "scorpio_utils/network/udp.hpp"
 #include "scorpio_utils/threading/jthread.hpp"
@@ -188,7 +189,15 @@ TYPED_TEST(DatagramSocketTest, HighLoad) {
   ASSERT_TRUE(socket2.is_open()) << "Failed to create second UDP socket";
 
   constexpr size_t NUM_PACKETS = 10000;
+  // The kernel drops what does not fit in the receive buffer, so a sender that never waits loses packets whenever the
+  // receiver thread is slow. The default buffer fits about 220 of these packets. The queue of SimulatedSocket has no
+  // limit, and waiting for its delayed packets would only make the test slow.
+  constexpr size_t MAX_IN_FLIGHT =
+    std::is_same_v<TypeParam, scorpio_utils::network::UdpSocket> ? 64 : NUM_PACKETS;
+  // Only reached when a packet is lost
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
 
+  std::atomic<size_t> received(0);
   scorpio_utils::threading::JThread receiver_thread([&]() {
       std::unordered_set<uint32_t> received_values;
       uint8_t buffer[512];
@@ -206,20 +215,30 @@ TYPED_TEST(DatagramSocketTest, HighLoad) {
         EXPECT_EQ(receive_result.ok_value().byte_count, 4);
         EXPECT_TRUE(received_values.insert(*reinterpret_cast<uint32_t*>(buffer)).second) <<
           "Duplicate packet received: " << *reinterpret_cast<uint32_t*>(buffer);
+        received.store(received_values.size(), std::memory_order_relaxed);
       }
-      EXPECT_GE(received_values.size(), SCU_AS(size_t, NUM_PACKETS * 0.7)) << "Too many packets were lost";
     });
+  // Ends a receive() that waits for a lost packet, also when an assertion below leaves the test early
+  SCU_DEFER([&socket1]() { socket1.close(); });
+
+  const auto wait_until_received = [&](size_t count) {
+      while (received.load(std::memory_order_relaxed) < count && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+      return received.load(std::memory_order_relaxed) >= count;
+    };
 
   for (size_t i = 0; i < NUM_PACKETS; ++i) {
+    if (i >= MAX_IN_FLIGHT) {
+      ASSERT_TRUE(wait_until_received(i - MAX_IN_FLIGHT + 1)) <<
+        "Packets were lost: sent " << i << ", received " << received.load(std::memory_order_relaxed);
+    }
     uint32_t value = static_cast<uint32_t>(i);
     auto send_result = socket2.send(reinterpret_cast<uint8_t*>(&value), sizeof(value),
                                     scorpio_utils::network::localhost, 14352);
     ASSERT_TRUE(send_result.is_ok()) << "Failed to send data: " << send_result.err()->get();
     EXPECT_EQ(send_result.ok()->get(), sizeof(value));
   }
-  SCU_JTHREAD([&]() {
-      std::this_thread::sleep_for(std::chrono::seconds(10));
-      socket1.close();
-      socket2.close();
-  });
+  EXPECT_TRUE(wait_until_received(NUM_PACKETS)) <<
+    "Packets were lost: sent " << NUM_PACKETS << ", received " << received.load(std::memory_order_relaxed);
 }
