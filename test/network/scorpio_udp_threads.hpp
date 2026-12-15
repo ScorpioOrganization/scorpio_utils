@@ -29,8 +29,8 @@ inline std::vector<std::string> scorpio_udp_thread_names() {
 // peer leave or time out, a moment after the test that used it returned. A test program that exits meanwhile lets
 // those threads use what exit() already destroyed (the mock UDP network, static objects of the library), so it waits
 // for them first, and fails if they never stop (a ScorpioUdp that leaked). Register it once per test program:
-//   [[maybe_unused]] static auto* const environment =
-//     ::testing::AddGlobalTestEnvironment(new WaitForScorpioUdpThreads());
+// [[maybe_unused]] static auto* const environment =
+// ::testing::AddGlobalTestEnvironment(new WaitForScorpioUdpThreads());
 class WaitForScorpioUdpThreads final : public ::testing::Environment {
 public:
   void TearDown() override {

@@ -256,8 +256,8 @@ if(BUILD_TESTING)
   target_compile_options(test_scorpio_udp_gmock PRIVATE -std=gnu++17)
   scu_sanitize_test(test_scorpio_udp_gmock)
 
-  # Scripted socket traffic, packet by packet
-  ament_add_gtest(test_scorpio_udp_framework test/network/test_scorpio_udp_framework.cpp TIMEOUT 180)
+  # Scripted socket traffic, packet by packet. Takes about 145 s on a laptop with the sanitizers, CI runners are slower
+  ament_add_gtest(test_scorpio_udp_framework test/network/test_scorpio_udp_framework.cpp TIMEOUT 400)
   target_link_libraries(test_scorpio_udp_framework network_mock_time ${SANITIZED_SUPPORT_LIBRARIES})
   scu_sanitize_test(test_scorpio_udp_framework)
 endif()
