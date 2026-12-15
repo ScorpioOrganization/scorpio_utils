@@ -8,19 +8,15 @@
 #include <utility>
 #include <vector>
 
-#if !defined(SCORPIO_UTILS_FRAMEWORK) || SCORPIO_UTILS_FRAMEWORK != 1
-# error "SCORPIO_UTILS_FRAMEWORK must be defined to 1 to compile this test"
-# ifdef SCORPIO_UTILS_FRAMEWORK
-#  undef SCORPIO_UTILS_FRAMEWORK
-# endif
-# define SCORPIO_UTILS_FRAMEWORK 1
+#if !defined(SCORPIO_UTILS_MOCK_TIME) || SCORPIO_UTILS_MOCK_TIME != 1
+# error "SCORPIO_UTILS_MOCK_TIME must be defined to 1 to compile this test"
 #endif
 #include "scorpio_utils/assert.hpp"
 #include "scorpio_utils/decorators.hpp"
 #include "scorpio_utils/expected.hpp"
 #include "scorpio_utils/network/scorpio_udp.hpp"
-#include "scorpio_utils/network/udp.hpp"
 #include "scorpio_utils/types.hpp"
+#include "scripted_socket.hpp"
 
 using scorpio_utils::Expected;
 using scorpio_utils::network::Code;
@@ -36,7 +32,6 @@ using scorpio_utils::network::ScorpioUdpStream;
 using scorpio_utils::network::StreamSendError;
 using scorpio_utils::network::UdpData;
 using scorpio_utils::network::UdpMessageInfo;
-using scorpio_utils::network::UdpSocket;
 using scorpio_utils::Success;
 using scorpio_utils::Unexpected;
 using scorpio_utils::testing::MockTimeProvider;
@@ -217,7 +212,7 @@ class EventInTime {
 public:
   virtual Expected<Success, std::string> execute(
     int64_t time,
-    UdpSocket& socket,
+    ScriptedSocket& socket,
     std::shared_ptr<ScorpioUdp> connection
   ) = 0;
   virtual std::string name() = 0;
@@ -228,7 +223,7 @@ class NoOpEvent final : public EventInTime {
 public:
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket&,
+    ScriptedSocket&,
     std::shared_ptr<ScorpioUdp>
   ) override {
     return Success();
@@ -245,7 +240,7 @@ class SleepEvent final : public EventInTime {
 public:
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket&,
+    ScriptedSocket&,
     std::shared_ptr<ScorpioUdp>
   ) override {
     std::this_thread::sleep_for(std::chrono::nanoseconds(_sleep_time));
@@ -263,7 +258,7 @@ class StartScorpioUdp final : public EventInTime {
 public:
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket&,
+    ScriptedSocket&,
     std::shared_ptr<ScorpioUdp> connection
   ) override {
     if (connection->start()) {
@@ -287,7 +282,7 @@ public:
 
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket&,
+    ScriptedSocket&,
     std::shared_ptr<ScorpioUdp> connection
   ) override {
     connection->set_auto_accept(_auto_accept);
@@ -309,7 +304,7 @@ public:
 
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket&,
+    ScriptedSocket&,
     std::shared_ptr<ScorpioUdp> connection
   ) override {
     if (connection->listen(_ip, _port)) {
@@ -334,7 +329,7 @@ public:
 
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket& socket,
+    ScriptedSocket& socket,
     std::shared_ptr<ScorpioUdp>
   ) override {
     socket.add_to_receive_queue<true>(_return_value, std::move(_data));
@@ -360,7 +355,7 @@ public:
 
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket& socket,
+    ScriptedSocket& socket,
     std::shared_ptr<ScorpioUdp>
   ) override {
     if (auto result = socket.get_from_send_queue()) {
@@ -430,7 +425,7 @@ static bool is_background_packet(
 // `expected` (exact ip/port/bytes) is seen or `max_attempts` time ticks elapse.
 // Shared by ExpectPacketTimeout and the connection-id-aware lazy events below.
 static Expected<Success, std::string> drain_until_match(
-  UdpSocket& socket, Ipv4 remote_ip, Port remote_port,
+  ScriptedSocket& socket, Ipv4 remote_ip, Port remote_port,
   const std::vector<uint8_t>& expected, int64_t period, size_t max_attempts) {
   const auto time_provider = ScorpioUdp::get_time_provider();
   for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
@@ -475,7 +470,7 @@ public:
 
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket& socket,
+    ScriptedSocket& socket,
     std::shared_ptr<ScorpioUdp>
   ) override {
     return drain_until_match(socket, _remote_ip, _remote_port, _data, _period, _max_attempts);
@@ -492,7 +487,7 @@ class DrainSendQueueEvent final : public EventInTime {
 public:
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket& socket,
+    ScriptedSocket& socket,
     std::shared_ptr<ScorpioUdp>
   ) override {
     while (socket.get_from_send_queue<false>()) { }
@@ -541,7 +536,7 @@ public:
 
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket& socket,
+    ScriptedSocket& socket,
     std::shared_ptr<ScorpioUdp>
   ) override {
     const auto time_provider = ScorpioUdp::get_time_provider();
@@ -608,7 +603,7 @@ public:
 
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket& socket,
+    ScriptedSocket& socket,
     std::shared_ptr<ScorpioUdp>
   ) override {
     const auto time_provider = ScorpioUdp::get_time_provider();
@@ -652,7 +647,7 @@ public:
   : _ns(ns) { }
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket&,
+    ScriptedSocket&,
     std::shared_ptr<ScorpioUdp>
   ) override {
     const auto time_provider = ScorpioUdp::get_time_provider();
@@ -735,7 +730,7 @@ public:
 
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket& socket,
+    ScriptedSocket& socket,
     std::shared_ptr<ScorpioUdp>
   ) override {
     const auto time_provider = ScorpioUdp::get_time_provider();
@@ -799,7 +794,7 @@ public:
 
   Expected<Success, std::string> execute(
     int64_t,
-    UdpSocket&,
+    ScriptedSocket&,
     std::shared_ptr<ScorpioUdp> scorpio_udp
   ) override {
     const auto time_provider = ScorpioUdp::get_time_provider();
@@ -846,7 +841,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp> _scorpio_udp
     ) override {
       SCU_ASSERT(!_handle->_connection.has_value(), "Handle already contains a connection");
@@ -877,7 +872,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_connection.has_value(), "Handle does not contain a connection");
@@ -908,7 +903,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp> _scorpio_udp
     ) override {
       SCU_ASSERT(!_handle->_connection.has_value(), "Handle already contains a connection");
@@ -942,7 +937,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_connection.has_value(), "Handle does not contain a connection");
@@ -981,7 +976,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_connection.has_value(), "Handle does not contain a connection");
@@ -1014,7 +1009,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_connection.has_value(), "Handle does not contain a connection");
@@ -1057,7 +1052,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket& socket,
+      ScriptedSocket& socket,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_connection.has_value(), "Handle does not contain a connection");
@@ -1102,7 +1097,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket& socket,
+      ScriptedSocket& socket,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_connection.has_value(), "Handle does not contain a connection");
@@ -1144,7 +1139,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket& socket,
+      ScriptedSocket& socket,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_connection.has_value(), "Handle does not contain a connection");
@@ -1227,7 +1222,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_connection.has_value(), "Handle does not contain a connection");
@@ -1325,7 +1320,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(!_handle->_stream.has_value(), "Handle already contains a stream");
@@ -1359,7 +1354,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(!_handle->_stream.has_value(), "Handle already contains a stream");
@@ -1388,7 +1383,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
       if (SCU_UNLIKELY((*(_handle->_stream))->close() != _expect_success)) {
@@ -1418,7 +1413,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -1456,7 +1451,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -1504,7 +1499,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -1549,7 +1544,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -1595,7 +1590,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -1639,7 +1634,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -1684,7 +1679,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -1729,7 +1724,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -1797,7 +1792,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket&,
+      ScriptedSocket&,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -1862,7 +1857,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket& socket,
+      ScriptedSocket& socket,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -1944,7 +1939,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket& socket,
+      ScriptedSocket& socket,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -1995,7 +1990,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket& socket,
+      ScriptedSocket& socket,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -2060,7 +2055,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket& socket,
+      ScriptedSocket& socket,
       std::shared_ptr<ScorpioUdp>
     ) override {
       std::shared_ptr<ScorpioUdpConnection> connection;
@@ -2115,7 +2110,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket& socket,
+      ScriptedSocket& socket,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -2159,7 +2154,7 @@ public:
 public:
     Expected<Success, std::string> execute(
       int64_t,
-      UdpSocket& socket,
+      ScriptedSocket& socket,
       std::shared_ptr<ScorpioUdp>
     ) override {
       SCU_ASSERT(_handle->_stream.has_value(), "Handle does not contain a stream");
@@ -2200,7 +2195,7 @@ struct EventQueueItem {
 
 class ScorpioUdpTester : public ::testing::Test {
   std::shared_ptr<MockTimeProvider> _time_provider;
-  std::unique_ptr<UdpSocket> _socket;
+  std::shared_ptr<ScriptedSocket> _socket;
   std::shared_ptr<ScorpioUdp> _connection;
   size_t _task_execution;
 
@@ -2211,10 +2206,10 @@ class ScorpioUdpTester : public ::testing::Test {
 protected:
   void SetUp() override {
     _task_execution = 0;
-    _socket = std::make_unique<decltype(_socket)::element_type>();
+    _socket = std::make_shared<ScriptedSocket>();
     _time_provider = ScorpioUdp::get_time_provider();
     _time_provider->set_time(0);
-    _connection = ScorpioUdp::create(*_socket);
+    _connection = ScorpioUdp::create(_socket);
     stabilize_delay();
   }
 
