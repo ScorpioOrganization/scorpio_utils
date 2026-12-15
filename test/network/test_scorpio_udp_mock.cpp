@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <optional>
 #include <set>
 #include <thread>
@@ -11,6 +12,7 @@
 #include "scorpio_utils/decorators.hpp"
 #include "scorpio_utils/network/scorpio_udp.hpp"
 #include "scorpio_udp_threads.hpp"
+#include "simulated_socket.hpp"
 #include "scorpio_utils/threading/jthread.hpp"
 
 using scorpio_utils::network::Ipv4;
@@ -27,7 +29,7 @@ using scorpio_utils::network::ScorpioUdpStream;
 // #define PORT SCU_AS(Port, 12007u)
 
 auto create_server(scorpio_utils::network::Port port) {
-  auto socket = ScorpioUdp::create();
+  auto socket = ScorpioUdp::create(std::make_shared<SimulatedSocket>());
   if (!socket->start()) {
     return std::shared_ptr<ScorpioUdp>(nullptr);
   }
@@ -39,7 +41,7 @@ auto create_server(scorpio_utils::network::Port port) {
 }
 
 auto create_client() {
-  auto socket = ScorpioUdp::create();
+  auto socket = ScorpioUdp::create(std::make_shared<SimulatedSocket>());
   if (!socket->start()) {
     return std::shared_ptr<ScorpioUdp>(nullptr);
   }
@@ -69,7 +71,7 @@ TEST(MockScorpioUdp, BasicSend) {
   const auto port = PORT;
   std::atomic<bool> server_ready(false);
   scorpio_utils::threading::JThread server([&server_ready, port]() {
-      auto socket = ScorpioUdp::create();
+      auto socket = ScorpioUdp::create(std::make_shared<SimulatedSocket>());
       ASSERT_TRUE(socket->start());
       std::ignore = socket->set_auto_accept(true);
       ASSERT_TRUE(socket->listen(localhost, port));
@@ -91,7 +93,7 @@ TEST(MockScorpioUdp, BasicSend) {
       EXPECT_EQ(data.value(), (std::vector<uint8_t>{ 'H', 'e', 'l', 'l', 'o', ' ', 'W', 'o', 'r', 'l', 'd', '!' }));
       std::this_thread::sleep_for(std::chrono::seconds(5));
     });
-  const auto socket = ScorpioUdp::create();
+  const auto socket = ScorpioUdp::create(std::make_shared<SimulatedSocket>());
   ASSERT_TRUE(socket->start());
   while (!server_ready.load(std::memory_order_relaxed)) {
     std::this_thread::yield();
@@ -187,9 +189,9 @@ TEST(MockScorpioUdp, EmptyMessageDoesNotSwallowNextMessage) {
   }
 }
 
-// Smoke test for the byte counters over the real UdpSocket/sender_thread/
-// receiver_thread path (the framework build's scripted queues bypass this).
-// Bounds are loose, not exact, since the mock link's delay/loss and periodic
+// Smoke test for the byte counters over the real sender_thread/receiver_thread
+// path with the production clock.
+// Bounds are loose, not exact, since the simulated link's delay and periodic
 // heartbeats make an exact byte total nondeterministic here.
 TEST(MockScorpioUdp, ByteCountersTrackTraffic) {
   const auto [client_connection, server_connection] = get_client_server_connection(PORT);
@@ -293,7 +295,8 @@ TEST(MockScorpioUdp, ByteCountersTrackTraffic) {
 
 // Soak test for the self-healing pass: several reliable streams churn through
 // create -> send batch -> receiver-side close -> recreate cycles, all under the
-// mock link's 10% loss and 10-50 ms delay. The receiver closes a stream only
+// simulated link's 10-100 ms delay and reordering (it loses nothing, packets that
+// are late are still retransmitted). The receiver closes a stream only
 // after the full batch arrived, so a CLOSED client stream proves delivery; a
 // panicked incarnation is simply retried with a fresh epoch (exercising the
 // stale-incarnation CREATE handling). The only requirement is progress: every

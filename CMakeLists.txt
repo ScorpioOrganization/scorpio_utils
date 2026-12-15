@@ -176,6 +176,7 @@ if(BUILD_TESTING)
     network/test_orderer.cpp
     network/test_scorpio_udp.cpp
     network/test_scorpio_udp_injection.cpp
+    network/test_scorpio_udp_mock.cpp
     network/test_types.cpp
     network/test_udp.cpp
     ros/test_ros_utils.cpp
@@ -222,42 +223,13 @@ if(BUILD_TESTING)
   # right on the ament_add_gtest 60s default. Give it a generous budget.
   set_tests_properties(test_scorpio_udp PROPERTIES TIMEOUT 180)
 
-  add_library(network_mock STATIC
-    test/network/mock_udp.cpp
-    src/network/ip.cpp
-    src/network/scorpio_udp.cpp
-  )
-  target_link_libraries(network_mock fmt::fmt)
-  scu_sanitize(network_mock)
+  # Socket on a network simulated in the test process
+  foreach(TEST_NAME test_udp test_scorpio_udp_mock)
+    target_sources(${TEST_NAME} PRIVATE test/network/simulated_socket.cpp)
+  endforeach()
 
-  # Test of mock_udp.cpp required for network tests
-  ament_add_gtest(test_mock_udp test/network/test_udp.cpp)
-
-  target_compile_definitions(test_mock_udp PRIVATE
-    -DSCU_MOCK_UDP_DELAY_MIN_MS=10
-    -DSCU_MOCK_UDP_DELAY_MAX_MS=50
-    -DSCU_MOCK_UDP_PACKET_LOSS_PERCENTAGE=10
-  )
-
-  target_link_libraries(test_mock_udp network_mock)
-  scu_sanitize_test(test_mock_udp)
-
-  # Uncomment to enable packet loss and delay simulation in tests
-  # However, right now it fails - needs to be fixed (possibly mock udp implementation issue)
-
-  # Test of mock_udp.cpp required for network tests
-  # The churn/restart soak tests run tens of seconds of simulated loss on top
-  # of the original suite - the 60s ament default is too tight.
-  ament_add_gtest(test_scorpio_udp_mock test/network/test_scorpio_udp_mock.cpp TIMEOUT 180)
-
-  target_compile_definitions(test_scorpio_udp_mock PRIVATE
-    -DSCU_MOCK_UDP_DELAY_MIN_MS=10
-    -DSCU_MOCK_UDP_DELAY_MAX_MS=50
-    -DSCU_MOCK_UDP_PACKET_LOSS_PERCENTAGE=10
-  )
-
-  target_link_libraries(test_scorpio_udp_mock network_mock ${SANITIZED_SUPPORT_LIBRARIES})
-  scu_sanitize_test(test_scorpio_udp_mock)
+  # The churn/restart soak tests run tens of seconds on the simulated link - the 60s ament default is too tight.
+  set_tests_properties(test_scorpio_udp_mock PROPERTIES TIMEOUT 180)
 
   # ScorpioUdp on a clock the tests move (SCORPIO_UTILS_MOCK_TIME), for the tests that check its timing
   add_library(network_mock_time STATIC
