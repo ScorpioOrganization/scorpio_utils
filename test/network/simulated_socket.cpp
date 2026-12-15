@@ -43,7 +43,8 @@ struct SocketState {
 };
 
 static std::mutex simulated_sockets_mutex;
-static std::unordered_map<std::pair<Ipv4, Port>, std::set<Packet>> simulated_sent_messages{ };
+// multiset: packets that arrive at the same time are different packets, a set would drop all but one
+static std::unordered_map<std::pair<Ipv4, Port>, std::multiset<Packet>> simulated_sent_messages{ };
 static std::mt19937 rng{ std::random_device{ }() };
 
 static std::unordered_set<uint64_t> used_addresses{ };
