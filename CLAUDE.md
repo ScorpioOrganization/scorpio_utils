@@ -88,6 +88,10 @@ SCU_UDP_CREATE_RETRY_PERIOD          = 5'000'000'000
 SCU_UDP_IDLE_MAX_SLEEP               = 1'000'000  (ns, longest poll sleep of the ScorpioUdp threads while idle)
 ```
 
+Only `~ScorpioUdp` joins the threads of a ScorpioUdp. `ScorpioUdp::stop()` just tells them to end and wakes them
+(closes the channels and the socket). `panic()` runs on one of those threads and calls it, so neither may wait for
+another thread: the others can be panicking too or be running the destructor. A panic is final, `start()` works once.
+
 ScorpioUdp measures its heartbeats and timeouts on the monotonic clock (its shared `LazyTimeProvider` uses
 `Clock::MONOTONIC`), so a step of the system time cannot fake or delay a timeout; no time goes on the wire.
 `ScorpioUdp::set_auto_accept_streams(true)` makes every new connection (accepted or dialed) accept peer-created

@@ -33,6 +33,8 @@ class MemorySocket final : public scorpio_utils::network::DatagramSocket {
     std::optional<std::string> error;
     bool open = false;
     bool receiving = false;
+    bool block_send = false;
+    bool sending = false;
   };
 
   const std::shared_ptr<Inbox> _inbox;
@@ -74,6 +76,18 @@ public:
     return _inbox->receiving;
   }
 
+  // Makes send() wait from now on until the socket is closed, and fail then: a link that is stuck
+  void block_send() {
+    std::lock_guard lock(_inbox->mutex);
+    _inbox->block_send = true;
+  }
+
+  // True while a thread waits in a blocked send()
+  bool is_sending() const {
+    std::lock_guard lock(_inbox->mutex);
+    return _inbox->sending;
+  }
+
   bool is_open() const noexcept override {
     std::lock_guard lock(_inbox->mutex);
     return _inbox->open;
@@ -102,8 +116,14 @@ public:
   }
 
   Result<size_t> send(const uint8_t* data, size_t size, Ipv4, Port) override {
-    if (!is_open()) {
-      return scorpio_utils::Unexpected(std::string("Socket is closed"));
+    {
+      std::unique_lock lock(_inbox->mutex);
+      _inbox->sending = _inbox->block_send;
+      _inbox->changed.wait(lock, [this] { return !_inbox->open || !_inbox->block_send; });
+      _inbox->sending = false;
+      if (!_inbox->open) {
+        return scorpio_utils::Unexpected(std::string("Socket is closed"));
+      }
     }
     const auto drop_every = _drop_every.load();
     if (drop_every != 0 && ++_sent % drop_every == 0) {

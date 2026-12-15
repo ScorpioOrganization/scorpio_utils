@@ -197,13 +197,17 @@ ScorpioUdp::ScorpioUdp(std::shared_ptr<DatagramSocket> socket, std::shared_ptr<l
 
 ScorpioUdp::~ScorpioUdp() {
   SCU_LOG_INFO(_logger, "ScorpioUdp destructor called");
-  _awaiting_connections_channel.close();
-  _receiver_channel.close();
-  _sender_channel.close();
-  _control_sender_channel.close();
   stop();
-  std::lock_guard lock(_threads_mutex);
-  SCU_ASSERT(_threads.empty(), "ScorpioUdp threads not stopped");
+  // The only place that joins the threads. The processing thread can hold the last reference and run this itself.
+  // Everything it does after that works without the object.
+  const auto this_thread_id = std::this_thread::get_id();
+  for (auto& thread : _threads) {
+    if (thread.get_id() == this_thread_id) {
+      thread.detach();
+    } else {
+      thread.join();
+    }
+  }
   SCU_LOG_INFO(_logger, "ScorpioUdp destroyed");
 }
 
@@ -234,38 +238,25 @@ bool ScorpioUdp::send(
 }
 
 bool ScorpioUdp::stop() {
-  std::unique_lock lock(_threads_mutex, std::try_to_lock);
-  if (!lock.owns_lock()) {
-    return false;
-  }
-  bool expected = false;
-  if (SCU_UNLIKELY(!_stop.compare_exchange_strong(expected, true, std::memory_order_relaxed,
-    std::memory_order_relaxed))) {
+  if (_stop.exchange(true, std::memory_order_relaxed)) {
     return false;
   }
   SCU_LOG_INFO(_logger, "ScorpioUdp stopping");
   _auto_accept.store(false, std::memory_order_relaxed);
+  // Wakes whoever waits on them: nothing empties or fills the channels from now on
+  _awaiting_connections_channel.close();
+  _receiver_channel.close();
+  _sender_channel.close();
+  _control_sender_channel.close();
   _socket->close();
-  const auto this_thread_id = std::this_thread::get_id();
-  while (!_threads.empty()) {
-    if (_threads.back().get_id() == this_thread_id) {
-      _threads.back().detach();
-    } else if (_threads.back().joinable()) {
-      _threads.back().join();
-    }
-    _threads.pop_back();
-  }
-  _new_connections.reset();
-  SCU_LOG_INFO(_logger, "ScorpioUdp stopped");
   return true;
 }
 
 bool ScorpioUdp::start() {
-  bool expected = true;
-  if (SCU_UNLIKELY(!_stop.compare_exchange_strong(expected, false, std::memory_order_relaxed,
-                                                  std::memory_order_relaxed))) {
+  if (SCU_UNLIKELY(_started.exchange(true, std::memory_order_relaxed))) {
     return false;
   }
+  _stop.store(false, std::memory_order_relaxed);
   SCU_LOG_INFO(_logger, "ScorpioUdp starting");
   if (SCU_UNLIKELY(!_socket->open())) {
     panic("Failed to open socket");
@@ -287,21 +278,20 @@ scorpio_utils::Expected<scorpio_utils::Success, std::string> ScorpioUdp::listen(
 }
 
 SCU_NORETURN SCU_COLD void ScorpioUdp::panic(std::string&& message) {
-  std::unique_lock<std::mutex> lock(_panic_mutex, std::try_to_lock);
-  if (!lock.owns_lock()) {
-    // Lock mutex to delay returning from panic so, there is _panic_message set
-    lock.lock();
-    throw PanicException();
+  {
+    std::lock_guard lock(_panic_mutex);
+    SCU_LOG_FATAL(_logger, "Panic: {}", message);
+    // Only the first panic counts, the others are usually its consequences (the socket is closed)
+    if (!_panic.load(std::memory_order_relaxed)) {
+      _panic_message = std::move(message);
+      _panic_count.fetch_add(1, std::memory_order_relaxed);
+      _last_panic_time.store(_time_provider->get_time(), std::memory_order_relaxed);
+      _panic.store(true, std::memory_order_release);
+    }
   }
-  SCU_LOG_FATAL(_logger, "Panic: {}", message);
-  SCU_UNLIKELY_THROW_IF(_panic.load(std::memory_order_relaxed), PanicException, );
-  _panic_message = std::move(message);
-  _panic_count.fetch_add(1, std::memory_order_relaxed);
-  _last_panic_time.store(_time_provider->get_time(), std::memory_order_relaxed);
-  bool expected = false;
-  if (_panic.compare_exchange_strong(expected, true, std::memory_order_relaxed, std::memory_order_relaxed)) {
-    stop();
-  }
+  // This runs on one of the threads, so it must not wait for the others: they may be panicking too, or destroying this
+  // object
+  stop();
   throw PanicException();
 }
 
@@ -396,9 +386,9 @@ void ScorpioUdp::sender_thread() {
 
 void ScorpioUdp::processing_thread() {
   threading::set_current_thread_name("sudp_proc");
+  _start_signal.wait();
+  const auto self_weak = weak_from_this();
   try {
-    _start_signal.wait();
-    const auto self_weak = weak_from_this();
     std::shared_ptr<ScorpioUdp> self;
     while (SCU_LIKELY((self = self_weak.lock()) && !_stop.load(std::memory_order_relaxed))) {
       SCU_DEFER([&self] { self.reset(); });
@@ -416,6 +406,11 @@ void ScorpioUdp::processing_thread() {
     }
   } catch (const PanicException&) {
   } catch (const threading::ClosedChannelException&) {
+  }
+  // After a panic: accepted connections nobody took would keep this object alive forever, they hold a reference to it.
+  // Only this thread adds to the queue. Without `self` the object may be gone, and then the queue was empty.
+  if (const auto self = self_weak.lock()) {
+    while (_new_connections->receive()) { }
   }
 }
 
@@ -883,7 +878,11 @@ std::shared_ptr<ScorpioUdpConnection> ScorpioUdp::connect(
     shared_from_this()));
   connection->set_auto_accept_stream(_auto_accept_streams.load(std::memory_order_relaxed));
   connection->_start_signal.notify(100000);
-  _awaiting_connections_channel.send<true>(connection);
+  try {
+    _awaiting_connections_channel.send<true>(connection);
+  } catch (const threading::ClosedChannelException&) {
+    // Stopped by a panic. The thread of the connection notices that and fails the connection.
+  }
   return connection;
 }
 
