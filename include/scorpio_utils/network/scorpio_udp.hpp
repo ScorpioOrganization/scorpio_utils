@@ -670,7 +670,6 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
   // by the socket processing thread.
   std::unordered_map<std::pair<Ipv4, Port>, int64_t> _unknown_connection_reply_times;
   std::mutex _panic_mutex;
-  std::recursive_mutex _threads_mutex;
   std::unique_ptr<threading::Channel<std::shared_ptr<ScorpioUdpConnection>>> _new_connections;
   threading::Channel<UdpData, 1024 * 16> _sender_channel;
   // Control packets (everything except STREAM_DATA) bypass the bulk-data queue and
@@ -680,6 +679,8 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
   threading::Channel<UdpData, 1024 * 16> _control_sender_channel;
   threading::Channel<UdpData, 1024 * 16> _receiver_channel;
   threading::Channel<std::weak_ptr<ScorpioUdpConnection>> _awaiting_connections_channel;
+  std::atomic<bool> _started{ false };
+  // Filled by start(), joined by the destructor and by nothing else: a thread that waits for the others can deadlock
   std::vector<std::thread> _threads;
   void panic(std::string&& message);
   bool send(
@@ -758,13 +759,17 @@ public:
     std::shared_ptr<logger::Logger> logger = nullptr);
   ~ScorpioUdp();
 
+  /**
+   * Opens the socket and starts the threads. Works once: a panic (`is_panic()`) is final, create a new ScorpioUdp then.
+   * \return false when it was started before.
+   */
   bool start();
   Expected<Success, std::string> listen(Ipv4, Port port);
 
 private:
-  // This shall be public but it can't kill every process correctly
-  // - right now it is used in destructor which stops channels first
-  // so, it works - but then channels cannot be reopened
+  // Tells the threads to end and wakes them, without waiting for them, so any thread may call it.
+  // It is final, because closed channels cannot be reopened. That is why it is not public.
+  // Returns false when already stopped or not started.
   bool stop();
 
 public:

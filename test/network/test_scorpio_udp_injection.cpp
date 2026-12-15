@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -160,10 +161,117 @@ TEST_F(ScorpioUdpInjection, SocketErrorPanicsWithItsMessage) {
   ASSERT_TRUE(wait_until([&] { return scorpio_udp->is_panic(); }));
   ASSERT_TRUE(scorpio_udp->panic_message().has_value());
   EXPECT_NE(scorpio_udp->panic_message()->find("radio unplugged"), std::string::npos);
-  // The panicking thread still stops the others. Releasing the last ScorpioUdp pointer during that deadlocks
-  // (~ScorpioUdp waits for the panicking thread, which waits for the thread running the destructor), so wait it out.
-  EXPECT_TRUE(wait_until([] { return scorpio_udp_thread_names().empty(); }));
+  EXPECT_TRUE(wait_until([] { return scorpio_udp_thread_names().empty(); })) << "A panic should end every thread";
   EXPECT_FALSE(socket->is_open()) << "A panicked ScorpioUdp should close its socket";
+}
+
+// The last pointer goes away while the panicking thread still stops the others, so ~ScorpioUdp runs on the processing
+// thread or here, at the same time as the panic
+TEST_F(ScorpioUdpInjection, ReleaseDuringPanic) {
+  constexpr int ROUNDS = 100;
+  for (int i = 0; i < ROUNDS; ++i) {
+    const auto socket = MemorySocket::create_pair().first;
+    auto scorpio_udp = ScorpioUdp::create(socket);
+    ASSERT_TRUE(scorpio_udp->start());
+    ASSERT_TRUE(wait_until([&] { return socket->is_receiving(); }));
+
+    socket->fail_receive("radio unplugged");
+    while (!scorpio_udp->is_panic()) {
+      std::this_thread::yield();
+    }
+    scorpio_udp.reset();
+    ASSERT_TRUE(wait_until([] { return scorpio_udp_thread_names().empty(); })) << "Deadlock in round " << i;
+  }
+}
+
+// The panic closes the socket, which makes the send() on the other thread fail and panic as well
+TEST_F(ScorpioUdpInjection, PanicOnTwoThreadsAtOnce) {
+  const auto socket = MemorySocket::create_pair().first;
+  const auto scorpio_udp = ScorpioUdp::create(socket);
+  ASSERT_TRUE(scorpio_udp->start());
+  socket->block_send();
+  const auto connection = scorpio_udp->connect(localhost, SERVER_PORT);
+  ASSERT_TRUE(wait_until([&] { return socket->is_sending(); }));
+
+  socket->fail_receive("radio unplugged");
+  EXPECT_TRUE(wait_until([] { return scorpio_udp_thread_names().empty(); }));
+  EXPECT_EQ(scorpio_udp->panic_count(), 1u);
+  EXPECT_NE(scorpio_udp->panic_message()->find("radio unplugged"), std::string::npos);
+  EXPECT_TRUE(wait_until([&] { return !connection->is_alive(); }));
+}
+
+// Nothing empties the send queue after a panic, so whoever waits for room in it has to be told
+TEST_F(ScorpioUdpInjection, PanicReleasesSenderWaitingOnAFullQueue) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+  const auto stream =
+    link.client_connection->create_stream(2, { 0, ScorpioUdpStream::StreamQoS::Reliability::UNRELIABLE });
+  ASSERT_TRUE(stream);
+  // Taken by the server as well: an accepted stream left in the queue keeps its connection and ScorpioUdp alive
+  std::shared_ptr<ScorpioUdpStream> server_stream;
+  ASSERT_TRUE(wait_until([&] {
+      if (auto accepted = link.server_connection->get_accepted_stream()) {
+        server_stream = std::move(*accepted);
+      }
+      return server_stream && stream->is_active();
+  }));
+
+  client_socket->block_send();
+  std::atomic<size_t> sent{ 0 };
+  std::atomic<bool> finished{ false };
+  std::thread sender([&] {
+      while (stream->send({ 1 }).is_ok()) {
+        sent.fetch_add(1);
+      }
+      finished.store(true);
+    });
+  // The sender is stuck once the count stands still
+  size_t last_sent = 0;
+  EXPECT_TRUE(wait_until([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      return sent.load() != 0 && std::exchange(last_sent, sent.load()) == sent.load();
+  }));
+  EXPECT_FALSE(finished.load());
+
+  client_socket->fail_receive("radio unplugged");
+  EXPECT_TRUE(wait_until([&] { return finished.load(); }));
+  sender.join();
+}
+
+// The queue of accepted connections holds the connection, which holds the ScorpioUdp. A panic has to break that up.
+TEST_F(ScorpioUdpInjection, PanicReleasesAConnectionNobodyTook) {
+  auto [client_socket, server_socket] = MemorySocket::create_pair();
+  const std::weak_ptr<DatagramSocket> server_socket_weak = server_socket;
+  const auto client = ScorpioUdp::create(client_socket);
+  auto server = ScorpioUdp::create(server_socket);
+  server->set_auto_accept(true);
+  ASSERT_TRUE(server->start());
+  ASSERT_TRUE(client->start());
+  ASSERT_TRUE(server->listen(localhost, SERVER_PORT).is_ok());
+  const auto connection = client->connect(localhost, SERVER_PORT);
+  ASSERT_TRUE(wait_until([&] { return server->available_new_connections() != 0; }));
+
+  server.reset();
+  server_socket->fail_receive("radio unplugged");
+  server_socket.reset();
+  EXPECT_TRUE(wait_until([&] { return server_socket_weak.expired(); }));
+  std::ignore = connection->close();
+}
+
+TEST_F(ScorpioUdpInjection, PanickedCannotBeUsedAgain) {
+  const auto socket = MemorySocket::create_pair().first;
+  const auto scorpio_udp = ScorpioUdp::create(socket);
+  ASSERT_TRUE(scorpio_udp->start());
+  socket->fail_receive("radio unplugged");
+  ASSERT_TRUE(wait_until([&] { return scorpio_udp->is_panic() && !socket->is_open(); }));
+
+  EXPECT_FALSE(scorpio_udp->start());
+  EXPECT_FALSE(socket->is_open());
+  EXPECT_FALSE(scorpio_udp->get_accepted_connection().has_value());
+  const auto connection = scorpio_udp->connect(localhost, SERVER_PORT);
+  ASSERT_TRUE(connection);
+  EXPECT_TRUE(wait_until([&] { return connection->is_panic(); }));
 }
 
 TEST(ScorpioUdpInjectionDeathTest, NullSocketIsRejected) {
