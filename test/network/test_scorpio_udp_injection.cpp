@@ -151,6 +151,45 @@ TEST_F(ScorpioUdpInjection, KeepsTheSocketAlive) {
     << "Nothing uses the socket any more, so it should be released";
 }
 
+// A link that is not there, e.g. a radio nobody plugged in
+TEST_F(ScorpioUdpInjection, FailedOpenIsReported) {
+  const auto socket = MemorySocket::create_pair().first;
+  socket->fail_open("no radio on /dev/ttyUSB0");
+  const auto scorpio_udp = ScorpioUdp::create(socket);
+
+  bool started = true;
+  ASSERT_NO_THROW(started = scorpio_udp->start());
+  EXPECT_FALSE(started);
+  EXPECT_FALSE(scorpio_udp->is_running());
+  EXPECT_TRUE(scorpio_udp->is_panic());
+  EXPECT_EQ(scorpio_udp->panic_count(), 1u);
+  ASSERT_TRUE(scorpio_udp->panic_message().has_value());
+  EXPECT_NE(scorpio_udp->panic_message()->find("no radio on /dev/ttyUSB0"), std::string::npos)
+    << *scorpio_udp->panic_message();
+}
+
+// The application may ignore what start() returned, nothing may hang or crash then
+TEST_F(ScorpioUdpInjection, FailedOpenIsFinal) {
+  auto socket = MemorySocket::create_pair().first;
+  const std::weak_ptr<DatagramSocket> socket_weak = socket;
+  socket->fail_open("no radio on /dev/ttyUSB0");
+  auto scorpio_udp = ScorpioUdp::create(socket);
+  ASSERT_NO_THROW(std::ignore = scorpio_udp->start());
+
+  socket->fail_open(std::nullopt);
+  EXPECT_FALSE(scorpio_udp->start());
+  EXPECT_FALSE(socket->is_open());
+  EXPECT_FALSE(scorpio_udp->get_accepted_connection().has_value());
+  auto connection = scorpio_udp->connect(localhost, SERVER_PORT);
+  ASSERT_TRUE(connection);
+  EXPECT_TRUE(wait_until([&] { return connection->is_panic(); }));
+
+  connection.reset();
+  scorpio_udp.reset();
+  socket.reset();
+  EXPECT_TRUE(wait_until([&] { return socket_weak.expired(); }));
+}
+
 TEST_F(ScorpioUdpInjection, SocketErrorPanicsWithItsMessage) {
   const auto socket = MemorySocket::create_pair().first;
   const auto scorpio_udp = ScorpioUdp::create(socket);

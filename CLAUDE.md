@@ -91,6 +91,8 @@ SCU_UDP_IDLE_MAX_SLEEP               = 1'000'000  (ns, longest poll sleep of the
 Only `~ScorpioUdp` joins the threads of a ScorpioUdp. `ScorpioUdp::stop()` just tells them to end and wakes them
 (closes the channels and the socket). `panic()` runs on one of those threads and calls it, so neither may wait for
 another thread: the others can be panicking too or be running the destructor. A panic is final, `start()` works once.
+`panic()` ends its thread by throwing, so only those threads may call it. Code that runs on a thread of the application
+(`start()` when `open()` fails) calls `fail()`, which does the same without the throw.
 
 ScorpioUdp measures its heartbeats and timeouts on the monotonic clock (its shared `LazyTimeProvider` uses
 `Clock::MONOTONIC`), so a step of the system time cannot fake or delay a timeout; no time goes on the wire.

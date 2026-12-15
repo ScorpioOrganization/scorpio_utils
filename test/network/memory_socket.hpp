@@ -31,6 +31,7 @@ class MemorySocket final : public scorpio_utils::network::DatagramSocket {
     std::condition_variable changed;
     std::deque<std::pair<UdpMessageInfo, std::vector<uint8_t>>> packets;
     std::optional<std::string> error;
+    std::optional<std::string> open_error;
     bool open = false;
     bool receiving = false;
     bool block_send = false;
@@ -62,6 +63,12 @@ public:
   // Loses every n-th packet sent from now on, 0 loses none
   void drop_every(size_t n) { _drop_every.store(n); }
   size_t dropped() const { return _dropped.load(); }
+
+  // Makes open() fail with this error, std::nullopt makes it work again
+  void fail_open(std::optional<std::string> error) {
+    std::lock_guard lock(_inbox->mutex);
+    _inbox->open_error = std::move(error);
+  }
 
   // Makes receive() fail from now on
   void fail_receive(std::string error) {
@@ -97,6 +104,9 @@ public:
 
   Result<scorpio_utils::Success> open() override {
     std::lock_guard lock(_inbox->mutex);
+    if (_inbox->open_error) {
+      return scorpio_utils::Unexpected(std::string(*_inbox->open_error));
+    }
     _inbox->open = true;
     return scorpio_utils::Success();
   }

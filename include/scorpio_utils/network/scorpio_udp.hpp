@@ -682,6 +682,9 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
   std::atomic<bool> _started{ false };
   // Filled by start(), joined by the destructor and by nothing else: a thread that waits for the others can deadlock
   std::vector<std::thread> _threads;
+  // Puts this object into the panic state and stops it. Any thread may call it.
+  void fail(std::string&& message);
+  // fail(), then ends the calling thread with an exception. Only for the threads above, nobody else catches it.
   void panic(std::string&& message);
   bool send(
     std::optional<StreamNumber> stream_number,
@@ -761,7 +764,8 @@ public:
 
   /**
    * Opens the socket and starts the threads. Works once: a panic (`is_panic()`) is final, create a new ScorpioUdp then.
-   * \return false when it was started before.
+   * \return false when it was started before, or when the socket could not be opened. The latter is a panic too:
+   * `panic_message()` has the reason.
    */
   bool start();
   Expected<Success, std::string> listen(Ipv4, Port port);
