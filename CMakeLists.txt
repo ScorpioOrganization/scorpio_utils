@@ -175,6 +175,8 @@ if(BUILD_TESTING)
     gps/test_localization_converter.cpp
     network/test_orderer.cpp
     network/test_scorpio_udp.cpp
+    network/test_scorpio_udp_injection.cpp
+    network/test_scorpio_udp_mock.cpp
     network/test_types.cpp
     network/test_udp.cpp
     ros/test_ros_utils.cpp
@@ -221,96 +223,42 @@ if(BUILD_TESTING)
   # right on the ament_add_gtest 60s default. Give it a generous budget.
   set_tests_properties(test_scorpio_udp PROPERTIES TIMEOUT 180)
 
-  add_library(network_mock STATIC
-    test/network/mock_udp.cpp
+  # Socket on a network simulated in the test process
+  foreach(TEST_NAME test_udp test_scorpio_udp_mock)
+    target_sources(${TEST_NAME} PRIVATE test/network/simulated_socket.cpp)
+  endforeach()
+
+  # The churn/restart soak tests run tens of seconds on the simulated link - the 60s ament default is too tight.
+  set_tests_properties(test_scorpio_udp_mock PROPERTIES TIMEOUT 180)
+
+  # ScorpioUdp on a clock the tests move (SCORPIO_UTILS_MOCK_TIME), for the tests that check its timing
+  add_library(network_mock_time STATIC
     src/network/ip.cpp
     src/network/scorpio_udp.cpp
+    src/network/udp.cpp
   )
-  target_link_libraries(network_mock fmt::fmt)
-  scu_sanitize(network_mock)
-
-  # Test of mock_udp.cpp required for network tests
-  ament_add_gtest(test_mock_udp test/network/test_udp.cpp)
-
-  target_compile_definitions(test_mock_udp PRIVATE
-    -DSCU_MOCK_UDP_DELAY_MIN_MS=10
-    -DSCU_MOCK_UDP_DELAY_MAX_MS=50
-    -DSCU_MOCK_UDP_PACKET_LOSS_PERCENTAGE=10
-  )
-
-  target_link_libraries(test_mock_udp network_mock)
-  scu_sanitize_test(test_mock_udp)
-
-  # Uncomment to enable packet loss and delay simulation in tests
-  # However, right now it fails - needs to be fixed (possibly mock udp implementation issue)
-
-  # Test of mock_udp.cpp required for network tests
-  # The churn/restart soak tests run tens of seconds of simulated loss on top
-  # of the original suite - the 60s ament default is too tight.
-  ament_add_gtest(test_scorpio_udp_mock test/network/test_scorpio_udp_mock.cpp TIMEOUT 180)
-
-  target_compile_definitions(test_scorpio_udp_mock PRIVATE
-    -DSCU_MOCK_UDP_DELAY_MIN_MS=10
-    -DSCU_MOCK_UDP_DELAY_MAX_MS=50
-    -DSCU_MOCK_UDP_PACKET_LOSS_PERCENTAGE=10
-  )
-
-  target_link_libraries(test_scorpio_udp_mock network_mock ${SANITIZED_SUPPORT_LIBRARIES})
-  scu_sanitize_test(test_scorpio_udp_mock)
-
-  # Test of scorpio_udp with gmock for udp.hpp
-  ament_add_gtest(test_scorpio_udp_gmock test/network/test_scorpio_udp_gmock.cpp)
-
-  add_library(network_gmock STATIC
-    src/network/ip.cpp
-    src/network/scorpio_udp.cpp
-  )
-  target_link_libraries(network_gmock fmt::fmt)
-  target_compile_options(network_gmock PRIVATE -std=gnu++17)
-  target_compile_definitions(network_gmock PRIVATE
-    -DSCORPIO_UTILS_UDP_GMOCK=1
-    -DSCU_LOG_LEVEL=5
-  )
-  target_include_directories(network_gmock PRIVATE SYSTEM ${GMOCK_INCLUDE_DIRS})
-  target_link_libraries(network_gmock ${GMOCK_MAIN_LIBRARIES} ${GMOCK_LIBRARIES})
-  scu_sanitize(network_gmock)
-
-  target_link_libraries(test_scorpio_udp_gmock network_gmock ${SANITIZED_SUPPORT_LIBRARIES})
-  target_include_directories(test_scorpio_udp_gmock PRIVATE SYSTEM ${GMOCK_INCLUDE_DIRS})
-  target_link_libraries(test_scorpio_udp_gmock ${GMOCK_MAIN_LIBRARIES} ${GMOCK_LIBRARIES})
-  target_compile_options(test_scorpio_udp_gmock PRIVATE -std=gnu++17)
-  target_compile_definitions(test_scorpio_udp_gmock PRIVATE
-    -DSCORPIO_UTILS_UDP_GMOCK=1
-    -DSCU_LOG_LEVEL=5
-  )
-  scu_sanitize_test(test_scorpio_udp_gmock)
-
-  # Test of scorpio_udp with framework
-  ament_add_gtest(test_scorpio_udp_framework test/network/test_scorpio_udp_framework.cpp TIMEOUT 180)
-
-  add_library(network_framework_test STATIC
-    src/network/ip.cpp
-    src/network/scorpio_udp.cpp
-  )
-  target_link_libraries(network_framework_test fmt::fmt)
-  target_compile_definitions(network_framework_test PRIVATE
-    -DSCORPIO_UTILS_FRAMEWORK=1
+  target_link_libraries(network_mock_time fmt::fmt)
+  # PUBLIC: scorpio_udp.hpp has to look the same to the tests as to the library
+  target_compile_definitions(network_mock_time PUBLIC
+    -DSCORPIO_UTILS_MOCK_TIME=1
     -DSCU_LOG_LEVEL=5
     # Shrink the resend-history safety buffer so buffer-boundary behaviour (out-of-history
     # resend requests, QoS-depth overflow) is reachable in a handful of packets under test.
     -DSCU_UDP_QOS_DEPTH_SAFETY_BUFFER=8
   )
-  target_include_directories(network_framework_test PRIVATE SYSTEM ${GMOCK_INCLUDE_DIRS})
-  target_link_libraries(network_framework_test ${GMOCK_MAIN_LIBRARIES} ${GMOCK_LIBRARIES})
-  scu_sanitize(network_framework_test)
+  scu_sanitize(network_mock_time)
 
-  target_link_libraries(test_scorpio_udp_framework network_framework_test ${SANITIZED_SUPPORT_LIBRARIES})
-  target_compile_definitions(test_scorpio_udp_framework PRIVATE
-    -DSCORPIO_UTILS_FRAMEWORK=1
-    -DSCU_LOG_LEVEL=5
-    # Same history size as network_framework_test, so the tests can count packets against it
-    -DSCU_UDP_QOS_DEPTH_SAFETY_BUFFER=8
-  )
+  # gmock expectations on the socket
+  ament_add_gtest(test_scorpio_udp_gmock test/network/test_scorpio_udp_gmock.cpp)
+  target_link_libraries(test_scorpio_udp_gmock network_mock_time ${SANITIZED_SUPPORT_LIBRARIES})
+  target_include_directories(test_scorpio_udp_gmock PRIVATE SYSTEM ${GMOCK_INCLUDE_DIRS})
+  target_link_libraries(test_scorpio_udp_gmock ${GMOCK_MAIN_LIBRARIES} ${GMOCK_LIBRARIES})
+  target_compile_options(test_scorpio_udp_gmock PRIVATE -std=gnu++17)
+  scu_sanitize_test(test_scorpio_udp_gmock)
+
+  # Scripted socket traffic, packet by packet. Takes about 145 s on a laptop with the sanitizers, CI runners are slower
+  ament_add_gtest(test_scorpio_udp_framework test/network/test_scorpio_udp_framework.cpp TIMEOUT 400)
+  target_link_libraries(test_scorpio_udp_framework network_mock_time ${SANITIZED_SUPPORT_LIBRARIES})
   scu_sanitize_test(test_scorpio_udp_framework)
 endif()
 

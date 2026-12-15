@@ -1,18 +1,16 @@
 #include <gtest/gtest.h>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <tuple>
 #include "scorpio_utils/threading/signal.hpp"
 
-#if !defined(SCORPIO_UTILS_UDP_GMOCK) || SCORPIO_UTILS_UDP_GMOCK != 1
-# error "SCORPIO_UTILS_UDP_GMOCK must be defined to 1 to compile this test"
-# ifdef SCORPIO_UTILS_UDP_GMOCK
-#  undef SCORPIO_UTILS_UDP_GMOCK
-# endif
-# define SCORPIO_UTILS_UDP_GMOCK 1
+#if !defined(SCORPIO_UTILS_MOCK_TIME) || SCORPIO_UTILS_MOCK_TIME != 1
+# error "SCORPIO_UTILS_MOCK_TIME must be defined to 1 to compile this test"
 #endif
 #include "scorpio_utils/network/scorpio_udp.hpp"
-#include "scorpio_utils/network/udp.hpp"
+#include "gmock_socket.hpp"
+#include "scorpio_udp_threads.hpp"
 
 using std::literals::string_literals::operator""s;
 using scorpio_utils::network::ScorpioUdp;
@@ -21,7 +19,6 @@ using scorpio_utils::network::Port;
 using scorpio_utils::Expected;
 using scorpio_utils::Unexpected;
 using scorpio_utils::Success;
-using scorpio_utils::network::UdpSocket;
 using scorpio_utils::network::UdpMessageInfo;
 using scorpio_utils::threading::Signal;
 using scorpio_utils::network::Code;
@@ -36,8 +33,14 @@ using testing::AtMost;
 using testing::AtLeast;
 using testing::_;
 
+// ScorpioUdp shares the socket and lets go of it on its own thread, a moment after close(). gmock reports a mock that
+// is still alive at exit as leaked, so wait for that.
+[[maybe_unused]] static auto* const scorpio_udp_threads_environment =
+  ::testing::AddGlobalTestEnvironment(new WaitForScorpioUdpThreads());
+
 #define SOCKET_COMMON_SETUP \
-  UdpSocket socket; \
+  const auto socket_ptr = std::make_shared<GmockSocket>(); \
+  auto& socket = *socket_ptr; \
   Ipv4 ip(4, 3, 2, 1); \
   Port port = 1234; \
   Signal stop; \
@@ -63,7 +66,7 @@ using testing::_;
   .WillRepeatedly(Return(true));
 
 #define CREATE_SCORPIO_UDP \
-  auto scorpio_udp = ScorpioUdp::create(socket); \
+  auto scorpio_udp = ScorpioUdp::create(socket_ptr); \
   ASSERT_TRUE(scorpio_udp->start()); \
   ASSERT_TRUE(scorpio_udp->listen(ip, port))
 
@@ -94,7 +97,7 @@ TEST(ScorpioUdpGmock, Listen) {
       return "Failed to receive data"s;
     });
 
-  auto scorpio_udp = ScorpioUdp::create(socket); \
+  auto scorpio_udp = ScorpioUdp::create(socket_ptr); \
   EXPECT_TRUE(scorpio_udp->start()); \
   auto result = scorpio_udp->listen(ip, port);
   EXPECT_TRUE(result.is_ok()) << "Failed to listen: " << result.err_value();

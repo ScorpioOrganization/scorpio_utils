@@ -20,6 +20,7 @@
 #include <vector>
 #include "scorpio_utils/expected.hpp"
 #include "scorpio_utils/logger/logger.hpp"
+#include "scorpio_utils/network/datagram_socket.hpp"
 #include "scorpio_utils/network/orderer.hpp"
 #include "scorpio_utils/network/udp.hpp"
 #include "scorpio_utils/threading/channel.hpp"
@@ -28,14 +29,9 @@
 #include "scorpio_utils/time_provider/lazy_time_provider.hpp"
 #include "scorpio_utils/types.hpp"
 
-#if (defined(SCORPIO_UTILS_UDP_GMOCK) && SCORPIO_UTILS_UDP_GMOCK == 1) || \
-  (defined(SCORPIO_UTILS_FRAMEWORK) && SCORPIO_UTILS_FRAMEWORK == 1)
-# define SCU_UDP_MOCK
-#elif defined(SCU_UDP_MOCK)
-# error SCU_UDP_MOCK shall not be defined it is for internal use only
-#endif
-
-#ifdef SCU_UDP_MOCK
+// SCORPIO_UTILS_MOCK_TIME=1 is for tests only: it builds ScorpioUdp on a clock the test moves (MockTimeProvider) and
+// exposes generate_packets(). The library and everything including this header need the same setting.
+#if defined(SCORPIO_UTILS_MOCK_TIME) && SCORPIO_UTILS_MOCK_TIME == 1
 #include "scorpio_utils/testing/mock_time_provider.hpp"
 #endif
 
@@ -86,7 +82,7 @@ using FramesLeft = uint16_t;
 using ConnectionId = uint64_t;
 using StreamEpoch = uint8_t;
 
-#ifdef SCU_UDP_MOCK
+#if defined(SCORPIO_UTILS_MOCK_TIME) && SCORPIO_UTILS_MOCK_TIME == 1
 using TimeProvider = scorpio_utils::testing::MockTimeProvider;
 #else
 using TimeProvider = time_provider::LazyTimeProvider;
@@ -650,11 +646,7 @@ public:
 class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
   friend class ScorpioUdpConnection;
   std::shared_ptr<TimeProvider> _time_provider;
-  #ifndef SCU_UDP_MOCK
-  scorpio_utils::network::UdpSocket _socket;
-  #else
-  scorpio_utils::network::UdpSocket& _socket;
-  #endif
+  const std::shared_ptr<DatagramSocket> _socket;
   std::mutex _random_engine_mutex;
   std::mt19937_64 _random_engine;
   std::atomic<size_t> _mock_sequence_number;
@@ -711,15 +703,8 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
     const std::vector<uint8_t>& data,
     std::string&& panic_message = "Failed to send UDP packet");
 
-#ifndef SCU_UDP_MOCK
-  explicit
-#endif
-  ScorpioUdp(
-#ifdef SCU_UDP_MOCK
-    scorpio_utils::network::UdpSocket& socket,
-#endif
-    std::shared_ptr<logger::Logger> logger
-  );
+  explicit ScorpioUdp(std::shared_ptr<logger::Logger> logger);
+  ScorpioUdp(std::shared_ptr<DatagramSocket> socket, std::shared_ptr<logger::Logger> logger);
 
   void sender_thread();
   void receiver_thread();
@@ -761,12 +746,16 @@ public:
     return _sender_channel.available();
   }
 
+  /// A ScorpioUdp over a UdpSocket
+  [[nodiscard]] static std::shared_ptr<ScorpioUdp> create(std::shared_ptr<logger::Logger> logger = nullptr);
+  /**
+   * A ScorpioUdp over any DatagramSocket (another kind of link, a test double).
+   * \param socket Not null and used by nothing else. ScorpioUdp opens, binds and closes it, and keeps it alive until
+   * its threads have ended, which can be a moment after the last ScorpioUdp pointer is gone.
+   */
   [[nodiscard]] static std::shared_ptr<ScorpioUdp> create(
-#ifdef SCU_UDP_MOCK
-    scorpio_utils::network::UdpSocket& socket,
-#endif
-    std::shared_ptr<logger::Logger> logger = nullptr
-  );
+    std::shared_ptr<DatagramSocket> socket,
+    std::shared_ptr<logger::Logger> logger = nullptr);
   ~ScorpioUdp();
 
   bool start();
@@ -849,7 +838,7 @@ public:
 };
 }  // namespace scorpio_utils::network
 
-#ifdef SCU_UDP_MOCK
+#if defined(SCORPIO_UTILS_MOCK_TIME) && SCORPIO_UTILS_MOCK_TIME == 1
 std::optional<std::pair<size_t, std::vector<std::vector<uint8_t>>>> generate_packets(
   std::optional<scorpio_utils::network::StreamNumber> stream_number,
   std::atomic<size_t>& sequence_number,

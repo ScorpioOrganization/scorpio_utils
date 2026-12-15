@@ -29,7 +29,7 @@ colcon test-result --verbose
 
 Compiler flags are strict: `-std=c++17 -Wall -Wextra -Wpedantic -pedantic-errors -Wdeprecated -Wc++17-compat -Wconversion -Wsign-conversion -Wpessimizing-move -Werror`. Any new warning fails the build — fix the root cause instead of suppressing.
 
-Every test is built with AddressSanitizer and UndefinedBehaviorSanitizer (`-fsanitize=address,undefined -fno-sanitize-recover=all`, the `scu_sanitize` / `scu_sanitize_test` functions in [CMakeLists.txt](CMakeLists.txt)), and so is what it tests: the ScorpioUdp variant libraries and `<library>_sanitized`, a copy of every installed library built from the same sources. A sanitizer report fails the test (UBSan aborts instead of printing and going on). The installed libraries are not instrumented, since a process loading an ASan library needs the ASan runtime first. UBSan also changes what GCC can prove about value ranges, so it can raise `-Wconversion` errors a plain build does not (cast explicitly); `-Wmaybe-uninitialized` is off in sanitized GCC builds, whose false positives GCC documents. The ScorpioUdp test programs with real or mock sockets register `WaitForScorpioUdpThreads` ([test/network/scorpio_udp_threads.hpp](test/network/scorpio_udp_threads.hpp)): at exit they wait for every `sudp_*` thread to end, because ScorpioUdp winds down in the background and threads still running at `exit()` use destroyed globals; threads still there after `3 * SCU_UDP_TIMEOUT` fail the program as a leaked ScorpioUdp. An accepted connection nobody takes with `get_accepted_connection()` leaks its ScorpioUdp that way (the queue holds the connection, the connection holds the ScorpioUdp).
+Every test is built with AddressSanitizer and UndefinedBehaviorSanitizer (`-fsanitize=address,undefined -fno-sanitize-recover=all`, the `scu_sanitize` / `scu_sanitize_test` functions in [CMakeLists.txt](CMakeLists.txt)), and so is what it tests: `network_mock_time` and `<library>_sanitized`, a copy of every installed library built from the same sources. A sanitizer report fails the test (UBSan aborts instead of printing and going on). The installed libraries are not instrumented, since a process loading an ASan library needs the ASan runtime first. UBSan also changes what GCC can prove about value ranges, so it can raise `-Wconversion` errors a plain build does not (cast explicitly); `-Wmaybe-uninitialized` is off in sanitized GCC builds, whose false positives GCC documents. The ScorpioUdp test programs with real or mock sockets register `WaitForScorpioUdpThreads` ([test/network/scorpio_udp_threads.hpp](test/network/scorpio_udp_threads.hpp)): at exit they wait for every `sudp_*` thread to end, because ScorpioUdp winds down in the background and threads still running at `exit()` use destroyed globals; threads still there after `3 * SCU_UDP_TIMEOUT` fail the program as a leaked ScorpioUdp. An accepted connection nobody takes with `get_accepted_connection()` leaks its ScorpioUdp that way (the queue holds the connection, the connection holds the ScorpioUdp).
 
 Linting (mirrors `.github/workflows/ci-core.yml`; CI gates merges to `master`):
 
@@ -60,18 +60,21 @@ VSCode is configured to format C++ on save with the `zachflower.uncrustify` exte
 - Error handling uses the custom [`Expected<T, E>`](include/scorpio_utils/expected.hpp) (variant-based) and `Unexpected<E>`. There is no `std::expected` dependency — do not reach for the standard one.
 - `Success` and `Empty` (in [types.hpp](include/scorpio_utils/types.hpp)) are the sentinel value types for `Expected<Success, std::string>`-style returns; `Impossible` is the uninhabited "this branch cannot happen" type.
 
-### Build-flag-driven test variants of the network stack
+### The socket ScorpioUdp runs on
 
-The network library has a single source-of-truth (`src/network/scorpio_udp.cpp`, `include/scorpio_utils/network/{scorpio_udp,udp}.hpp`) that compiles into **four** different artifacts driven by preprocessor flags. This is intentional — when editing UDP or ScorpioUdp code, make sure all four still build and pass.
+`ScorpioUdp` sends and receives its packets through [`DatagramSocket`](include/scorpio_utils/network/datagram_socket.hpp), an abstract class. `ScorpioUdp::create(logger)` runs over a `UdpSocket` ([udp.hpp](include/scorpio_utils/network/udp.hpp)), `ScorpioUdp::create(socket, logger)` over whatever is passed in. To run it over another link (a radio), implement `DatagramSocket`: the comments in its header are the contract (threads, when `receive()` may return, which errors are fatal, how a link without IP addresses uses `Ipv4`/`Port`, the 512-byte datagrams it has to carry).
 
-| Target | Defines set in [CMakeLists.txt](CMakeLists.txt) | What `UdpSocket` becomes |
+The tests plug in their own sockets the same way, all in [test/network/](test/network/):
+
+| Socket | Used by | What it does |
 |---|---|---|
-| `network` (production) | `SCU_LOG_LEVEL=5` | Real BSD socket implementation |
-| `network_mock` → `test_mock_udp`, `test_scorpio_udp_mock` | `SCU_MOCK_UDP_DELAY_{MIN,MAX}_MS`, `SCU_MOCK_UDP_PACKET_LOSS_PERCENTAGE` | In-process mock with simulated delay/loss (see [test/network/mock_udp.cpp](test/network/mock_udp.cpp)) |
-| `network_gmock` → `test_scorpio_udp_gmock` | `SCORPIO_UTILS_UDP_GMOCK=1` | `UdpSocket` becomes a gmock object (`MOCK_METHOD` per call); compiled with `-std=gnu++17` because gmock needs it |
-| `network_framework_test` → `test_scorpio_udp_framework` | `SCORPIO_UTILS_FRAMEWORK=1` | `UdpSocket` exposes `_send_queue` / `_receive_queue` channels so tests script socket traffic |
+| `UdpSocket` | `test_udp`, `test_scorpio_udp` | Real loopback UDP |
+| `MemorySocket` | `test_scorpio_udp_injection` | Two sockets joined in memory, can lose every n-th packet or fail |
+| `SimulatedSocket` | `test_udp`, `test_scorpio_udp_mock` | In-process network with addresses and 10-100 ms of random delay (so reordering), no loss |
+| `GmockSocket` | `test_scorpio_udp_gmock` | gmock expectations; compiled with `-std=gnu++17` because gmock needs it |
+| `ScriptedSocket` | `test_scorpio_udp_framework` | Send and receive queues, so tests script the traffic packet by packet |
 
-`SCORPIO_UTILS_UDP_GMOCK` or `SCORPIO_UTILS_FRAMEWORK` also activates `SCU_UDP_MOCK` inside [network/scorpio_udp.hpp](include/scorpio_utils/network/scorpio_udp.hpp), which swaps the production `LazyTimeProvider` for `MockTimeProvider`. Time-dependent logic (heartbeats, timeouts, retries) is therefore driven by test code in mock builds.
+The clock is still chosen at compile time. `SCORPIO_UTILS_MOCK_TIME=1` swaps the production `LazyTimeProvider` for `MockTimeProvider` in [scorpio_udp.hpp](include/scorpio_utils/network/scorpio_udp.hpp) and exposes `generate_packets()`, so time-dependent logic (heartbeats, timeouts, retries) is driven by test code. The test library `network_mock_time` is built that way for the gmock and framework tests; the other tests link the production sources (`network_sanitized`). When editing ScorpioUdp code, make sure both builds compile and pass.
 
 Compile-time tunables that govern ScorpioUDP behavior (override via `target_compile_definitions` if needed):
 
@@ -99,7 +102,7 @@ the peer keeps asking for `SCU_UDP_TIMEOUT`). `ScorpioUdpStream::send()` returns
 a message whose packets do not all fit the free slots gets `BUFFER_FULL` (nothing sent, no sequence number used, no
 panic: retry once the peer acknowledged more, `is_send_buffer_full(bytes)` checks without sending, lock-free), one
 bigger than the whole ring or than 65537 packets gets `MESSAGE_TOO_LARGE` (no panic either), an inactive stream
-`INACTIVE`; only `SEND_FAILED` (socket or connection gone) panics the stream. The framework test target shrinks
+`INACTIVE`; only `SEND_FAILED` (socket or connection gone) panics the stream. `network_mock_time` shrinks
 `SCU_UDP_QOS_DEPTH_SAFETY_BUFFER` to 8 (library and test executable alike) so these limits take a handful of packets.
 A stream created on a connection that closes before activating it fails (`close()` panics the queued ones) and `create_stream` on a closed connection
 returns null; only an activated stream owns bits in the connection's stream masks.
@@ -110,7 +113,7 @@ The scorpio_udp protocol is described in @SCORPIO_UDP_PROTOCOL.md.
 
 [threading/](include/scorpio_utils/threading/) is the largest module. Notable pieces:
 
-- `Channel<T, Capacity>` ([channel.hpp](include/scorpio_utils/threading/channel.hpp)) — fixed-capacity MPMC queue, throws `ClosedChannelException` on send/receive after close. `Capacity` is a compile-time constant (the network framework variant's socket channels use `1024 * 1024`); every slot is a cache line touched in the constructor, so RSS is the full capacity. `Channel<T, 0>` is the unbounded variant (deque behind a mutex, same API and semantics, sending never blocks): use it where a full channel would block a producer that must not stall, or where a big capacity would only be reserved memory (ScorpioUdp stream and connection channels, `OSLogger`).
+- `Channel<T, Capacity>` ([channel.hpp](include/scorpio_utils/threading/channel.hpp)) — fixed-capacity MPMC queue, throws `ClosedChannelException` on send/receive after close. `Capacity` is a compile-time constant (the `ScriptedSocket` test class's socket channels use `1024 * 1024`); every slot is a cache line touched in the constructor, so RSS is the full capacity. `Channel<T, 0>` is the unbounded variant (deque behind a mutex, same API and semantics, sending never blocks): use it where a full channel would block a producer that must not stall, or where a big capacity would only be reserved memory (ScorpioUdp stream and connection channels, `OSLogger`).
 - `EagerSelect` ([eager_select.hpp](include/scorpio_utils/threading/eager_select.hpp)) — `select`-style multiplexer over anything exposing `SCU_EAGER_SELECT_IS_READY()` / `SCU_EAGER_SELECT_GET_VALUE()`. Channels and `ScorpioUdpStream` both implement this protocol so they can be waited on uniformly. It polls: `eager_select<Sleep, MaxSleep>` sleeps `Sleep` ns between checks and, with `MaxSleep > Sleep`, doubles the sleep while nothing is ready up to `MaxSleep` (cheap idle loops, at the cost of noticing a signal up to `MaxSleep` later).
 - `set_current_thread_name` ([thread_name.hpp](include/scorpio_utils/threading/thread_name.hpp)) — names the calling thread (15 characters at most) for `top -H` and debuggers.
 - `Signal`, `WaitGroup`, `AndThen`, `Future`, `JThread`, `ThreadPool`, `ThreadStreams`, `Waitable` round out the rest.

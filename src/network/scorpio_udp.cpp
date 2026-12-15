@@ -145,7 +145,7 @@ std::shared_ptr<TimeProvider> ScorpioUdp::get_time_provider() {
   if (auto provider = weak_provider.lock()) {
     return provider;
   }
-#ifdef SCU_UDP_MOCK
+#if defined(SCORPIO_UTILS_MOCK_TIME) && SCORPIO_UTILS_MOCK_TIME == 1
   auto provider = std::make_shared<TimeProvider>();
 #else
   // Heartbeats and timeouts measure durations: a step of the system time must not fake or delay them
@@ -155,43 +155,38 @@ std::shared_ptr<TimeProvider> ScorpioUdp::get_time_provider() {
   return provider;
 }
 
-std::shared_ptr<ScorpioUdp> ScorpioUdp::create(
-#ifdef SCU_UDP_MOCK
-  scorpio_utils::network::UdpSocket& socket,
-#endif
-  std::shared_ptr<logger::Logger> logger
-) {
-  auto ans = std::shared_ptr<ScorpioUdp>(new ScorpioUdp(
-#ifdef SCU_UDP_MOCK
-    socket,
-#endif
-    logger
-  ));
+std::shared_ptr<ScorpioUdp> ScorpioUdp::create(std::shared_ptr<logger::Logger> logger) {
+  auto ans = std::shared_ptr<ScorpioUdp>(new ScorpioUdp(std::move(logger)));
   ans->_start_signal.notify(100000);
   return ans;
 }
 
-ScorpioUdp::ScorpioUdp(
-#ifdef SCU_UDP_MOCK
-  scorpio_utils::network::UdpSocket& socket,
-#endif
-  std::shared_ptr<logger::Logger> logger
-)
+std::shared_ptr<ScorpioUdp> ScorpioUdp::create(
+  std::shared_ptr<DatagramSocket> socket,
+  std::shared_ptr<logger::Logger> logger) {
+  SCU_ASSERT(socket, "ScorpioUdp needs a socket, got a null pointer");
+  auto ans = std::shared_ptr<ScorpioUdp>(new ScorpioUdp(std::move(socket), std::move(logger)));
+  ans->_start_signal.notify(100000);
+  return ans;
+}
+
+ScorpioUdp::ScorpioUdp(std::shared_ptr<logger::Logger> logger)
+: ScorpioUdp(std::make_shared<UdpSocket>(), std::move(logger)) { }
+
+ScorpioUdp::ScorpioUdp(std::shared_ptr<DatagramSocket> socket, std::shared_ptr<logger::Logger> logger)
 : _time_provider([] {
       auto result = get_time_provider();
       result->set_time_offset(SCU_UDP_HEARTBEAT_PERIOD / 2);
       return result;
     }()),
-#ifdef SCU_UDP_MOCK
-  _socket(socket),
-#endif
+  _socket(std::move(socket)),
   _random_engine(SCU_AS(uint64_t, std::random_device{ }()) << 32 | SCU_AS(uint64_t, std::random_device{ }())),
   _received_bytes(0),
   _send_bytes(0),
   _auto_accept(false),
   _auto_accept_streams(false),
   _stop(true),
-  _logger(logger),
+  _logger(std::move(logger)),
   _panic(false),
   _panic_count(0),
   _last_panic_time(0),
@@ -217,7 +212,7 @@ bool ScorpioUdp::send(
   Port remote_port,
   std::vector<uint8_t>&& packet
 ) {
-  if (SCU_UNLIKELY(!_socket.is_open())) {
+  if (SCU_UNLIKELY(!_socket->is_open())) {
     SCU_LOG_ERROR(_logger, "Failed to send packet because socket is not open");
     return false;
   }
@@ -250,7 +245,7 @@ bool ScorpioUdp::stop() {
   }
   SCU_LOG_INFO(_logger, "ScorpioUdp stopping");
   _auto_accept.store(false, std::memory_order_relaxed);
-  _socket.close();
+  _socket->close();
   const auto this_thread_id = std::this_thread::get_id();
   while (!_threads.empty()) {
     if (_threads.back().get_id() == this_thread_id) {
@@ -272,7 +267,7 @@ bool ScorpioUdp::start() {
     return false;
   }
   SCU_LOG_INFO(_logger, "ScorpioUdp starting");
-  if (SCU_UNLIKELY(!_socket.open())) {
+  if (SCU_UNLIKELY(!_socket->open())) {
     panic("Failed to open socket");
     return false;
   }
@@ -285,10 +280,10 @@ bool ScorpioUdp::start() {
 }
 
 scorpio_utils::Expected<scorpio_utils::Success, std::string> ScorpioUdp::listen(Ipv4 local_ip, Port port) {
-  if (SCU_UNLIKELY(_socket.is_bound())) {
+  if (SCU_UNLIKELY(_socket->is_bound())) {
     return Unexpected("Socket is already bound"s);
   }
-  return _socket.bind(local_ip, port);
+  return _socket->bind(local_ip, port);
 }
 
 SCU_NORETURN SCU_COLD void ScorpioUdp::panic(std::string&& message) {
@@ -336,7 +331,7 @@ void ScorpioUdp::receiver_thread() {
   try {
     while (SCU_LIKELY(!_stop.load(std::memory_order_relaxed))) {
       std::vector<uint8_t> data(SCU_UDP_MAX_PACKET_SIZE);
-      auto result = _socket.receive(data.data(), data.size());
+      auto result = _socket->receive(data.data(), data.size());
       if (SCU_UNLIKELY(result.is_err())) {
         panic("Failed to receive data: " + std::move(result).err_value());
       }
@@ -380,13 +375,13 @@ void ScorpioUdp::sender_thread() {
       SCU_ASSERT(msg.data.size() <= SCU_UDP_MAX_PACKET_SIZE,
         "UDP message size is too large (" << msg.data.size()
                                           << " bytes), max is " << SCU_UDP_MAX_PACKET_SIZE << " bytes");
-      if (SCU_UNLIKELY(!_socket.is_open())) {
+      if (SCU_UNLIKELY(!_socket->is_open())) {
         panic("Socket is not open");
       }
       // SCU_LOG_TRACE(_logger, "Sending to: {}",
       // create_log(msg.ip, msg.port, parse_header(msg.data).ok().value(), msg.data));
       _send_bytes.fetch_add(msg.data.size(), std::memory_order_relaxed);
-      auto result = _socket.send(msg.data.data(), msg.data.size(), msg.ip, msg.port);
+      auto result = _socket->send(msg.data.data(), msg.data.size(), msg.ip, msg.port);
       if (SCU_UNLIKELY(result.is_err())) {
         panic(std::move(result).err_value());
       }

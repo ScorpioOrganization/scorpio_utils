@@ -2,6 +2,8 @@
 
 ScorpioUdp is a connection-oriented, multiplexed protocol built on top of raw UDP. It adds reliable and unreliable ordered streams, connection handshaking, heartbeat-driven keepalive, and selective retransmission - all within a 512-byte packet budget.
 
+Raw UDP is the default transport. The protocol only needs unreliable datagrams, so any `DatagramSocket` ([datagram_socket.hpp](include/scorpio_utils/network/datagram_socket.hpp)) can carry it: pass one to `ScorpioUdp::create(socket, logger)`.
+
 ## Architecture
 
 ```mermaid

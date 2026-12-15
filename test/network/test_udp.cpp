@@ -1,17 +1,27 @@
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <memory>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 #include <variant>
+#include "scorpio_utils/network/datagram_socket.hpp"
 #include "scorpio_utils/network/udp.hpp"
 #include "scorpio_utils/threading/jthread.hpp"
+#include "simulated_socket.hpp"
 
-TEST(UdpSocketTest, CreateAndBind) {
-  scorpio_utils::network::UdpSocket socket;
+// The simulated socket stands in for UdpSocket in other tests, so both have to pass the same tests
+template<typename Socket>
+class DatagramSocketTest : public ::testing::Test { };
+using SocketTypes = ::testing::Types<scorpio_utils::network::UdpSocket, SimulatedSocket>;
+TYPED_TEST_SUITE(DatagramSocketTest, SocketTypes, );
+
+TYPED_TEST(DatagramSocketTest, CreateAndBind) {
+  TypeParam socket;
   ASSERT_TRUE(socket.open().is_ok()) << "Failed to create UDP socket";
   ASSERT_TRUE(socket.is_open()) << "Failed to create UDP socket";
 
@@ -21,10 +31,10 @@ TEST(UdpSocketTest, CreateAndBind) {
   EXPECT_TRUE(socket.is_bound()) << "Socket should be bound";
 }
 
-TEST(UdpSocketTest, SendAndReceive) {
+TYPED_TEST(DatagramSocketTest, SendAndReceive) {
   std::atomic<bool> server_started(false);
   std::thread server_thread([&server_started]() {
-      scorpio_utils::network::UdpSocket socket(scorpio_utils::network::Ipv4(0x7F000001), 14346);
+      TypeParam socket(scorpio_utils::network::Ipv4(0x7F000001), 14346);
       ASSERT_TRUE(socket.is_open()) << "Failed to create server socket";
       ASSERT_TRUE(socket.is_bound()) << "Server socket should be bound";
 
@@ -42,7 +52,7 @@ TEST(UdpSocketTest, SendAndReceive) {
     std::this_thread::yield();
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  scorpio_utils::network::UdpSocket socket(scorpio_utils::network::Ipv4(0x7F000001), 14347);
+  TypeParam socket(scorpio_utils::network::Ipv4(0x7F000001), 14347);
   ASSERT_TRUE(socket.is_open()) << "Failed to create client socket";
   ASSERT_TRUE(socket.is_bound()) << "Client socket should be bound";
   const char* message = "Hello World";
@@ -53,8 +63,44 @@ TEST(UdpSocketTest, SendAndReceive) {
   server_thread.join();
 }
 
-TEST(UdpSocketTest, DoubleBind) {
-  scorpio_utils::network::UdpSocket socket;
+// ScorpioUdp only knows DatagramSocket, so the whole life of a socket has to work through it. Final: code that uses
+// UdpSocket directly keeps its direct calls.
+TYPED_TEST(DatagramSocketTest, WorksThroughTheInterface) {
+  static_assert(std::is_final_v<TypeParam>);
+  const std::unique_ptr<scorpio_utils::network::DatagramSocket> sender =
+    std::make_unique<TypeParam>();
+  const std::unique_ptr<scorpio_utils::network::DatagramSocket> receiver =
+    std::make_unique<TypeParam>();
+  for (const auto& socket : { sender.get(), receiver.get() }) {
+    EXPECT_FALSE(socket->is_open());
+    EXPECT_FALSE(socket->is_bound());
+    ASSERT_TRUE(socket->open().is_ok());
+    EXPECT_TRUE(socket->is_open());
+  }
+  ASSERT_TRUE(sender->bind(scorpio_utils::network::localhost, 14354).is_ok());
+  ASSERT_TRUE(receiver->bind(scorpio_utils::network::localhost, 14355).is_ok());
+  EXPECT_TRUE(receiver->is_bound());
+
+  const std::array<uint8_t, 3> message{ 1, 2, 3 };
+  auto send_result = sender->send(message.data(), message.size(), scorpio_utils::network::localhost, 14355);
+  ASSERT_TRUE(send_result.is_ok()) << send_result.err_value();
+  EXPECT_EQ(send_result.ok_value(), message.size());
+
+  std::array<uint8_t, 512> buffer{ };
+  auto receive_result = receiver->receive(buffer.data(), buffer.size());
+  ASSERT_TRUE(receive_result.is_ok()) << receive_result.err_value();
+  EXPECT_EQ(receive_result.ok_value().byte_count, message.size());
+  EXPECT_EQ(receive_result.ok_value().remote_ip, scorpio_utils::network::localhost);
+  EXPECT_EQ(receive_result.ok_value().remote_port, 14354);
+  EXPECT_TRUE(std::equal(message.begin(), message.end(), buffer.begin()));
+
+  EXPECT_TRUE(receiver->close());
+  EXPECT_FALSE(receiver->is_open());
+  EXPECT_FALSE(receiver->close()) << "Closing twice should report that nothing was open";
+}
+
+TYPED_TEST(DatagramSocketTest, DoubleBind) {
+  TypeParam socket;
   ASSERT_TRUE(socket.open().is_ok()) << "Failed to create UDP socket";
   ASSERT_TRUE(socket.is_open()) << "Failed to create UDP socket";
 
@@ -67,11 +113,11 @@ TEST(UdpSocketTest, DoubleBind) {
   EXPECT_FALSE(second_bind_result.is_ok()) << "Socket should not allow double binding";
 }
 
-TEST(UdpSocketTest, MoveAssignment) {
-  scorpio_utils::network::UdpSocket socket1(false);
+TYPED_TEST(DatagramSocketTest, MoveAssignment) {
+  TypeParam socket1(false);
   ASSERT_FALSE(socket1.is_open()) << "Failed to create first UDP socket";
   {
-    scorpio_utils::network::UdpSocket socket2(true);
+    TypeParam socket2(true);
     ASSERT_TRUE(socket2.is_open()) << "Failed to create second UDP socket";
     socket1 = std::move(socket2);
   }
@@ -82,8 +128,8 @@ TEST(UdpSocketTest, MoveAssignment) {
   EXPECT_TRUE(socket1.is_bound()) << "Socket should be bound after move assignment";
 }
 
-TEST(UdpSocketTest, SendAndReceiveOnClosedSocket) {
-  scorpio_utils::network::UdpSocket socket;
+TYPED_TEST(DatagramSocketTest, SendAndReceiveOnClosedSocket) {
+  TypeParam socket;
   ASSERT_FALSE(socket.is_open()) << "Socket should not be open";
 
   uint8_t buffer[512];
@@ -96,8 +142,8 @@ TEST(UdpSocketTest, SendAndReceiveOnClosedSocket) {
   EXPECT_TRUE(send_result.is_err()) << "Send should fail on closed socket";
 }
 
-TEST(UdpSocketTest, CloseWhileReceiving) {
-  scorpio_utils::network::UdpSocket socket(scorpio_utils::network::localhost, 14350);
+TYPED_TEST(DatagramSocketTest, CloseWhileReceiving) {
+  TypeParam socket(scorpio_utils::network::localhost, 14350);
   ASSERT_TRUE(socket.open()) << "Failed to create UDP socket";
 
   std::atomic<bool> receive_started(false);
@@ -123,10 +169,10 @@ TEST(UdpSocketTest, CloseWhileReceiving) {
     "Receive thread should finish after socket is closed";
 }
 
-TEST(UdpSocketTest, MoveConstructor) {
-  scorpio_utils::network::UdpSocket socket1(true);
+TYPED_TEST(DatagramSocketTest, MoveConstructor) {
+  TypeParam socket1(true);
   ASSERT_TRUE(socket1.is_open()) << "Failed to create first UDP socket";
-  scorpio_utils::network::UdpSocket socket2(std::move(socket1));
+  TypeParam socket2(std::move(socket1));
   ASSERT_TRUE(socket2.is_open()) << "Socket should be valid after move construction";
   EXPECT_FALSE(socket2.is_bound()) << "Socket should not be bound after move construction";
   auto bind_result = socket2.bind(scorpio_utils::network::Ipv4(0x7F000001), 14351);
@@ -135,9 +181,9 @@ TEST(UdpSocketTest, MoveConstructor) {
   EXPECT_FALSE(socket1.is_open()) << "Original socket should be invalid after move construction";
 }
 
-TEST(UdpSocketTest, HighLoad) {
-  scorpio_utils::network::UdpSocket socket1(scorpio_utils::network::localhost, 14352);
-  scorpio_utils::network::UdpSocket socket2(scorpio_utils::network::localhost, 14353);
+TYPED_TEST(DatagramSocketTest, HighLoad) {
+  TypeParam socket1(scorpio_utils::network::localhost, 14352);
+  TypeParam socket2(scorpio_utils::network::localhost, 14353);
   ASSERT_TRUE(socket1.is_open()) << "Failed to create first UDP socket";
   ASSERT_TRUE(socket2.is_open()) << "Failed to create second UDP socket";
 
