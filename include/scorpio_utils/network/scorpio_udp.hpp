@@ -486,7 +486,10 @@ private:
   std::mutex _close_mutex;
   // Unbounded: memory follows the backlog and the receiving thread never blocks on a busy connection
   threading::Channel<std::pair<MessageHeader, UdpData>, 0> _incoming_packets;
-  threading::Channel<std::shared_ptr<ScorpioUdpStream>, 1024> _awaiting_streams;
+  // Streams create_stream() made that the processing thread has to announce to the peer. Weak: the streams belong to
+  // the application, one it dropped meanwhile is not created at all. Unbounded: without an answer from the peer
+  // nothing empties the queue, and create_stream() must not block on it.
+  threading::Channel<std::weak_ptr<ScorpioUdpStream>, 0> _awaiting_streams;
   constexpr static size_t max_streams_count = std::numeric_limits<StreamNumber>::max() + 1;
   // The fact that there is a second level of stream mask makes stream removal impossible
   // to do without mutual exclusivity
@@ -546,11 +549,11 @@ private:
 
 public:
   SCU_ALWAYS_INLINE bool SCU_EAGER_SELECT_IS_READY() noexcept {
-    return _awaiting_streams.SCU_EAGER_SELECT_IS_READY();
+    return _new_streams.SCU_EAGER_SELECT_IS_READY();
   }
 
-  SCU_ALWAYS_INLINE decltype(auto) SCU_EAGER_SELECT_GET_VALUE() noexcept {
-    return _awaiting_streams.SCU_EAGER_SELECT_GET_VALUE();
+  SCU_ALWAYS_INLINE std::shared_ptr<ScorpioUdpStream> SCU_EAGER_SELECT_GET_VALUE() noexcept {
+    return hand_out(_new_streams.SCU_EAGER_SELECT_GET_VALUE());
   }
 
   SCU_ALWAYS_INLINE ~ScorpioUdpConnection() {

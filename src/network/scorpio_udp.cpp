@@ -1662,8 +1662,10 @@ void ScorpioUdpConnection::processing_thread() {
         scorpio_utils::network::UdpData> data) SCU_ALWAYS_INLINE_RAW {
           process_packets(std::move(data));
         },
-        [this](std::shared_ptr<ScorpioUdpStream> stream) SCU_ALWAYS_INLINE_RAW {
-          pull_awaiting_streams(std::move(stream));
+        [this](std::weak_ptr<ScorpioUdpStream> stream_weak) SCU_ALWAYS_INLINE_RAW {
+          if (auto stream = stream_weak.lock()) {
+            pull_awaiting_streams(std::move(stream));
+          }
         },
         [] (Empty) SCU_ALWAYS_INLINE_RAW { /* Timeout */ },
       }, threading::eager_select<10'000, SCU_UDP_IDLE_MAX_SLEEP>(_incoming_packets, _awaiting_streams, timeout));
@@ -1707,7 +1709,9 @@ void ScorpioUdpConnection::panic_streams() {
   // stay NEW forever with nothing driving them.
   try {
     while (auto stream_opt = _awaiting_streams.receive()) {
-      (*stream_opt)->panic(clone(reason));
+      if (auto stream = stream_opt->lock()) {
+        stream->panic(clone(reason));
+      }
     }
   } catch (const threading::ClosedChannelException&) {
   }
@@ -1807,10 +1811,12 @@ bool ScorpioUdpConnection::close(bool send_disconnect) {
   // it may only be accessed by that thread or after it has been joined.
   _stop.store(true, std::memory_order_relaxed);
   // Streams still waiting to be activated fail like the active ones closed below, otherwise they would stay NEW
-  // forever (and keep this connection alive, a stream holds its parent)
+  // forever
   try {
-    while (auto stream = _awaiting_streams.receive<false>()) {
-      (*stream)->panic("Connection closed before the stream was created");
+    while (auto stream_opt = _awaiting_streams.receive<false>()) {
+      if (auto stream = stream_opt->lock()) {
+        stream->panic("Connection closed before the stream was created");
+      }
     }
   } catch (const threading::ClosedChannelException&) {
     // Closed (and drained) by an earlier close(), e.g. before the destructor's
