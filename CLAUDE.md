@@ -99,8 +99,11 @@ A stream keeps its connection alive and a connection its ScorpioUdp (`_parent`),
 it. What waits in a queue inside the library must never own what the queue belongs to, or nothing is released any more.
 So accepted connections and streams have just `_parent_raw` until `hand_out()` gives them to the application, and the
 ones nobody takes are closed by `~ScorpioUdp` / destroyed with their connection. Library code uses `_parent_raw`.
-For the same reason a library thread must not wait for the application: it holds a reference meanwhile. A request that
-finds the accept queue full stays unanswered and the peer repeats it (`network_mock_time` has a queue of 8 to test that).
+For the same reason a library thread must not wait for the application or for a stuck link: it holds a reference
+meanwhile. A request that finds the accept queue full stays unanswered and the peer repeats it (`network_mock_time` has a
+queue of 8 to test that). Control packets that find their send queue full are dropped, and a retransmission waits for room
+only while the link takes packets (`send_unless_stuck()`). Not waiting at all starves retransmissions when the
+application floods the link. Only `ScorpioUdpStream::send()`, on the thread of the application, waits without a limit.
 
 ScorpioUdp measures its heartbeats and timeouts on the monotonic clock (its shared `LazyTimeProvider` uses
 `Clock::MONOTONIC`), so a step of the system time cannot fake or delay a timeout; no time goes on the wire.

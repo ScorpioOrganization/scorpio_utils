@@ -214,3 +214,28 @@ TEST_F(ScorpioUdpAcceptQueue, FullStreamQueueDoesNotBlock) {
   server.reset();
   EXPECT_TRUE(wait_until([&] { return server_socket_weak.expired(); }));
 }
+
+// Every probe wants an answer and the link takes none. The thread that answers holds a reference, it must not wait.
+TEST_F(ScorpioUdpAcceptQueue, FullSendQueueDoesNotKeepScorpioUdpAlive) {
+  auto [peer_socket, server_socket] = MemorySocket::create_pair();
+  const std::weak_ptr<DatagramSocket> server_socket_weak = server_socket;
+  Peers peers(peer_socket);
+  auto server = ScorpioUdp::create(server_socket);
+  ASSERT_TRUE(server->start());
+  server_socket->block_send();
+  for (int i = 0; i < 17 * 1024; ++i) {
+    peers.probe();
+  }
+  ASSERT_TRUE(wait_until([&] { return server_socket->is_sending(); }));
+  // All probes are handled, or the thread is stuck with the rest of them
+  ptrdiff_t last = -1;
+  ASSERT_TRUE(wait_until([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      const auto waiting = static_cast<ptrdiff_t>(server->available_incoming_packets());
+      return std::exchange(last, waiting) == waiting;
+  }, std::chrono::seconds(20)));
+
+  server_socket.reset();
+  server.reset();
+  EXPECT_TRUE(wait_until([&] { return server_socket_weak.expired(); }));
+}

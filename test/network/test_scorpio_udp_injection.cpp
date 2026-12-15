@@ -16,6 +16,7 @@
 #include "scorpio_udp_threads.hpp"
 #include "scorpio_utils/network/datagram_socket.hpp"
 #include "scorpio_utils/network/scorpio_udp.hpp"
+#include "scorpio_utils/threading/channel.hpp"
 #include "scorpio_utils/threading/eager_select.hpp"
 
 // ScorpioUdp over a socket it is given. This is the production library with the production clock: only the socket
@@ -483,9 +484,24 @@ TEST_F(ScorpioUdpInjection, EagerSelectOnAConnectionGivesAcceptedStreams) {
   EXPECT_EQ(server_stream->get_connection(), link.server_connection);
 }
 
+// The same as get_accepted_stream() does then
+TEST_F(ScorpioUdpInjection, EagerSelectOnAClosedConnectionThrows) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+  EXPECT_TRUE(link.client_connection->close());
+  ASSERT_TRUE(wait_until([&] { return !link.server_connection->is_alive(); }));
+
+  scorpio_utils::threading::EagerSelectTimeout timeout(1'000'000'000, ScorpioUdp::get_time_provider());
+  EXPECT_THROW(std::ignore = scorpio_utils::threading::eager_select(*link.server_connection, timeout.start()),
+    scorpio_utils::threading::ClosedChannelException);
+}
+
 // One thread takes what it can get while the other one lets go of the server, at a different moment every round
 TEST_F(ScorpioUdpInjection, ReleaseWhileTaking) {
   constexpr int ROUNDS = 30;
+  int connections = 0;
+  int streams = 0;
   for (int i = 0; i < ROUNDS; ++i) {
     auto [client_socket, server_socket] = MemorySocket::create_pair();
     const std::weak_ptr<DatagramSocket> server_socket_weak = server_socket;
@@ -494,21 +510,63 @@ TEST_F(ScorpioUdpInjection, ReleaseWhileTaking) {
     ASSERT_NO_FATAL_FAILURE(link.start());
     const auto stream =
       link.client_connection->create_stream(1, { 0, ScorpioUdpStream::StreamQoS::Reliability::UNRELIABLE });
-    std::thread taker([server = link.server, i]() mutable {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(i);
+    std::thread taker([&connections, &streams, server = link.server, i]() mutable {
+        // A new connection needs about 50 ms until it accepts a stream
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5 * i);
         std::optional<std::shared_ptr<ScorpioUdpConnection>> connection;
         while (!connection && std::chrono::steady_clock::now() < deadline) {
           connection = server->get_accepted_connection();
         }
         server.reset();
+        connections += connection ? 1 : 0;
         while (connection && std::chrono::steady_clock::now() < deadline) {
-          std::ignore = (*connection)->get_accepted_stream();
+          streams += (*connection)->get_accepted_stream() ? 1 : 0;
         }
       });
     link.server.reset();
     taker.join();
     ASSERT_TRUE(released(server_socket_weak)) << "Leak in round " << i;
   }
+  EXPECT_GT(connections, 0) << "The test did not test anything";
+  EXPECT_GT(streams, 0) << "The test did not test anything";
+}
+
+// The threads of ScorpioUdp hold references while they work, so they must not wait for a link that does not move
+TEST_F(ScorpioUdpInjection, ReleaseWithAFullQueueOnAStuckLink) {
+  auto [client_socket, server_socket] = MemorySocket::create_pair();
+  const std::weak_ptr<DatagramSocket> client_socket_weak = client_socket;
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+  auto bulk = link.client_connection->create_stream(2, { 0, ScorpioUdpStream::StreamQoS::Reliability::UNRELIABLE });
+  std::vector<std::shared_ptr<ScorpioUdpStream>> streams;
+  for (uint16_t i = 0; i < 8; ++i) {
+    const auto id = static_cast<uint16_t>(10 + i);
+    streams.push_back(
+      link.client_connection->create_stream(id, { 100, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED }));
+  }
+  ASSERT_TRUE(wait_until([&] {
+      return bulk->is_active() &&
+      std::all_of(streams.begin(), streams.end(), [](const auto& stream) { return stream->is_active(); });
+  }));
+
+  // Every stream has a packet that has to be sent again, and there is no room for any of them
+  client_socket->block_send();
+  ASSERT_TRUE(wait_until([&] { return client_socket->is_sending(); }));
+  for (const auto& stream : streams) {
+    ASSERT_TRUE(stream->send({ 1 }).is_ok());
+  }
+  while (link.client->available_outgoing_packets() < 16 * 1024) {
+    ASSERT_TRUE(bulk->send({ 2 }).is_ok());
+  }
+  std::this_thread::sleep_for(std::chrono::nanoseconds(2 * SCU_UDP_RESEND_INTERVAL));
+
+  client_socket.reset();
+  bulk.reset();
+  streams.clear();
+  link.client_stream.reset();
+  link.client_connection.reset();
+  link.client.reset();
+  EXPECT_TRUE(released(client_socket_weak));
 }
 
 TEST_F(ScorpioUdpInjection, PanickedCannotBeUsedAgain) {

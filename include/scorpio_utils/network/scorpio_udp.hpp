@@ -222,6 +222,13 @@ enum class StreamSendError : uint8_t {
   SEND_FAILED,
 };
 
+/// What became of a packet a library thread handed to the queue of the sender thread (internal)
+enum class SendQueueResult : uint8_t {
+  QUEUED,
+  QUEUE_FULL,
+  CLOSED,
+};
+
 class ScorpioUdpStream : public std::enable_shared_from_this<ScorpioUdpStream> {
 public:
   enum class State : uint8_t {
@@ -541,6 +548,8 @@ private:
     Code code, const std::vector<uint8_t>& data, std::optional<StreamNumber> stream_number = std::nullopt,
     std::optional<std::reference_wrapper<std::atomic<size_t>>> sequence_number = std::nullopt);
   bool send(std::vector<uint8_t>&& packet);
+  // ScorpioUdp::send_unless_stuck() to the peer of this connection
+  SendQueueResult send_unless_stuck(std::vector<uint8_t>&& packet);
   void send_or_panic(
     Code code, const std::vector<uint8_t>& data,
     std::string&& message = "Failed to send message in send");
@@ -554,7 +563,8 @@ private:
   }
 
 public:
-  SCU_ALWAYS_INLINE bool SCU_EAGER_SELECT_IS_READY() noexcept {
+  /// Throws ClosedChannelException once the connection is closed, like get_accepted_stream()
+  SCU_ALWAYS_INLINE bool SCU_EAGER_SELECT_IS_READY() {
     return _new_streams.SCU_EAGER_SELECT_IS_READY();
   }
 
@@ -720,6 +730,11 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
   std::vector<std::thread> _threads;
   // Puts this object into the panic state and stops it. Any thread may call it.
   void fail(std::string&& message);
+  // Queues a packet for the sender thread without waiting for room. When the queue is full, `packet` is left as it was.
+  SendQueueResult try_send(Ipv4 remote_ip, Port remote_port, std::vector<uint8_t>& packet);
+  // Like try_send(), but waits for room as long as the link takes packets. The library threads must not wait longer:
+  // they hold references, so waiting for a stuck link would keep everything alive after the application dropped it.
+  SendQueueResult send_unless_stuck(Ipv4 remote_ip, Port remote_port, std::vector<uint8_t>&& packet);
   // fail(), then ends the calling thread with an exception. Only for the threads above, nobody else catches it.
   void panic(std::string&& message);
   bool send(
@@ -729,6 +744,9 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
     Ipv4 remote_ip,
     Port remote_port,
     const std::vector<uint8_t>& data);
+  // Stream data waits for room in the queue, which slows down an application that sends more than the link takes.
+  // Control packets never wait: one that finds its queue full is lost, like a datagram on the way.
+  // Returns false when this ScorpioUdp is stopped.
   bool send(
     Ipv4 remote_ip,
     Port remote_port,

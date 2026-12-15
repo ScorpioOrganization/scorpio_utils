@@ -34,6 +34,7 @@ using scorpio_utils::network::Port;
 using scorpio_utils::network::ScorpioUdp;
 using scorpio_utils::network::ScorpioUdpConnection;
 using scorpio_utils::network::ScorpioUdpStream;
+using scorpio_utils::network::SendQueueResult;
 using scorpio_utils::network::SeqNumber;
 using scorpio_utils::network::StreamNumber;
 using scorpio_utils::network::UdpData;
@@ -224,21 +225,77 @@ ScorpioUdp::~ScorpioUdp() {
   SCU_LOG_INFO(_logger, "ScorpioUdp destroyed");
 }
 
+// Control traffic (heartbeats, handshakes, closes) gets its own queue so bulk STREAM_DATA cannot starve it - the sender
+// thread drains control first.
+static bool is_control_packet(const std::vector<uint8_t>& packet) {
+  return Code(packet[0]).get_command() != Code::STREAM_DATA;
+}
+
+SendQueueResult ScorpioUdp::try_send(Ipv4 remote_ip, Port remote_port, std::vector<uint8_t>& packet) {
+  SCU_ASSERT(!packet.empty(), "Attempted to send an empty packet");
+  if (SCU_UNLIKELY(!_socket->is_open())) {
+    SCU_LOG_ERROR(_logger, "Failed to send packet because socket is not open");
+    return SendQueueResult::CLOSED;
+  }
+  try {
+    auto refused = (is_control_packet(packet) ? _control_sender_channel : _sender_channel).send<false>(UdpData{
+      /*._ip =   */ remote_ip,
+      /*._port = */ remote_port,
+      /*._data = */ std::move(packet),
+      });
+    if (SCU_LIKELY(!refused.has_value())) {
+      return SendQueueResult::QUEUED;
+    }
+    packet = std::move(refused->data);
+    return SendQueueResult::QUEUE_FULL;
+  } catch (const threading::ClosedChannelException&) {
+    SCU_LOG_ERROR(_logger, "Failed to send packet because sender channel is closed");
+    return SendQueueResult::CLOSED;
+  }
+}
+
+SendQueueResult ScorpioUdp::send_unless_stuck(Ipv4 remote_ip, Port remote_port, std::vector<uint8_t>&& packet) {
+  // Longer than one packet takes on a slow link
+  constexpr int64_t stuck_after = 1'000'000'000;
+  auto sent = _send_bytes.load(std::memory_order_relaxed);
+  auto last_progress = _time_provider->get_time();
+  while (true) {
+    const auto result = try_send(remote_ip, remote_port, packet);
+    if (SCU_LIKELY(result != SendQueueResult::QUEUE_FULL)) {
+      return result;
+    }
+    const auto now = _time_provider->get_time();
+    const auto sent_now = _send_bytes.load(std::memory_order_relaxed);
+    if (sent_now != sent) {
+      sent = sent_now;
+      last_progress = now;
+    } else if (sat_sub(now, last_progress) >= stuck_after) {
+      return SendQueueResult::QUEUE_FULL;
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(10));
+  }
+}
+
 bool ScorpioUdp::send(
   Ipv4 remote_ip,
   Port remote_port,
   std::vector<uint8_t>&& packet
 ) {
+  SCU_ASSERT(!packet.empty(), "Attempted to send an empty packet");
+  if (is_control_packet(packet)) {
+    const auto result = try_send(remote_ip, remote_port, packet);
+    if (SCU_UNLIKELY(result == SendQueueResult::QUEUE_FULL)) {
+      SCU_LOG_WARNING(_logger, "Dropping a control packet to {}:{}, the link does not take the packets sent before",
+        remote_ip.str(), remote_port);
+    }
+    return result != SendQueueResult::CLOSED;
+  }
   if (SCU_UNLIKELY(!_socket->is_open())) {
     SCU_LOG_ERROR(_logger, "Failed to send packet because socket is not open");
     return false;
   }
-  SCU_ASSERT(!packet.empty(), "Attempted to send an empty packet");
-  // Control traffic (heartbeats, handshakes, closes) gets its own queue so bulk
-  // STREAM_DATA cannot starve it - the sender thread drains control first.
-  const bool is_control = Code(packet[0]).get_command() != Code::STREAM_DATA;
   try {
-    (is_control ? _control_sender_channel : _sender_channel).send<true>({
+    _sender_channel.send<true>({
       /*._ip =   */ remote_ip,
       /*._port = */ remote_port,
       /*._data = */ std::move(packet),
@@ -1801,6 +1858,15 @@ bool ScorpioUdpConnection::send(std::vector<uint8_t>&& packet) {
   return true;
 }
 
+SendQueueResult ScorpioUdpConnection::send_unless_stuck(std::vector<uint8_t>&& packet) {
+  const auto packet_size = packet.size();
+  const auto result = _parent_raw->send_unless_stuck(_remote_ip, _remote_port, std::move(packet));
+  if (SCU_LIKELY(result == SendQueueResult::QUEUED)) {
+    _send_bytes.fetch_add(packet_size, std::memory_order_relaxed);
+  }
+  return result;
+}
+
 void ScorpioUdpConnection::send_or_panic(
   Code code, const std::vector<uint8_t>& data, std::string&& message) {
   if (SCU_UNLIKELY(!send(code, data))) {
@@ -2490,7 +2556,8 @@ void ScorpioUdpStream::handle_heartbeat_data(const std::vector<uint8_t>& data, s
   // tracking below it is stale for at least this pass.
   const auto ack_cursor = cursor;
   enum class ResendResult : uint8_t { SENT, SKIPPED, OUT_OF_HISTORY, FAILED };
-  auto try_resend = [this, sequence_number, now](size_t i) -> ResendResult {
+  bool queue_full = false;
+  auto try_resend = [this, sequence_number, now, &queue_full](size_t i) -> ResendResult {
       // Packet i is gone from history only once it has been pushed out of the ring buffer,
       // i.e. more than _sent_history.size() newer packets have been sent. Written as an
       // addition (not sat_sub) so it is correct at the boundary and while the buffer is not
@@ -2513,13 +2580,23 @@ void ScorpioUdpStream::handle_heartbeat_data(const std::vector<uint8_t>& data, s
         // heartbeat would turn one loss into a retransmission storm.
         return ResendResult::SKIPPED;
       }
+      if (SCU_UNLIKELY(queue_full)) {
+        return ResendResult::SKIPPED;
+      }
       SCU_LOG_TRACE(_logger, "Resending packet with sequence number {} on stream {}", i, _stream_number);
+      switch (_parent_raw->send_unless_stuck(clone(packet->data))) {
+        case SendQueueResult::QUEUED:
+          break;
+        case SendQueueResult::QUEUE_FULL:
+          // The link is stuck. Not marked as sent, so the next heartbeat tries again.
+          queue_full = true;
+          return ResendResult::SKIPPED;
+        case SendQueueResult::CLOSED:
+          panic("Failed to resend packet (maybe connection or socket is closed?)");
+          return ResendResult::FAILED;
+      }
       packet->last_send_time = now;
       _parent_raw->_retransmission_count.fetch_add(1, std::memory_order_relaxed);
-      if (SCU_UNLIKELY(!_parent_raw->send(clone(packet->data)))) {
-        panic("Failed to resend packet (maybe connection or socket is closed?)");
-        return ResendResult::FAILED;
-      }
       return ResendResult::SENT;
     };
   // Records a seq the peer is still requesting that has fallen out of history, keeping
