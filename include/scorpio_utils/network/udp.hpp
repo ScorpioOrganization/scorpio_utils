@@ -7,6 +7,7 @@
 #include <tuple>
 
 #include "scorpio_utils/expected.hpp"
+#include "scorpio_utils/network/datagram_socket.hpp"
 #include "scorpio_utils/network/ip.hpp"
 #include "scorpio_utils/types.hpp"
 #if defined(SCORPIO_UTILS_UDP_GMOCK) && SCORPIO_UTILS_UDP_GMOCK == 1
@@ -22,17 +23,10 @@ using scorpio_utils::threading::Channel;
 #endif
 
 namespace scorpio_utils::network {
-struct UdpMessageInfo {
-  size_t byte_count;
-  Ipv4 remote_ip;
-  Port remote_port;
-};
-
+#if defined(SCORPIO_UTILS_UDP_GMOCK) && SCORPIO_UTILS_UDP_GMOCK == 1
 class UdpSocket {
   UdpSocket(const UdpSocket&) = delete;
   UdpSocket& operator=(const UdpSocket&) = delete;
-
-#if defined(SCORPIO_UTILS_UDP_GMOCK) && SCORPIO_UTILS_UDP_GMOCK == 1
 
 public:
   SCU_ALWAYS_INLINE UdpSocket() { }
@@ -52,6 +46,9 @@ public:
   MOCK_METHOD(bool, is_bound, (), (const noexcept));
   virtual ~UdpSocket() = default;
 #elif defined(SCORPIO_UTILS_FRAMEWORK) && SCORPIO_UTILS_FRAMEWORK == 1
+class UdpSocket {
+  UdpSocket(const UdpSocket&) = delete;
+  UdpSocket& operator=(const UdpSocket&) = delete;
   mutable Channel<std::tuple<Ipv4, Port, std::vector<uint8_t>>, 1024 * 1024> _send_queue;
   mutable Channel<std::tuple<Expected<UdpMessageInfo, std::string>, std::vector<uint8_t>>, 1024 * 1024> _receive_queue;
   Channel<Expected<Success, std::string>, 1024 * 1024> _next_open_result;
@@ -189,6 +186,8 @@ public:
   }
 
 #else
+/// DatagramSocket over an IPv4 UDP socket of the operating system
+class UdpSocket final : public DatagramSocket {
   std::atomic<int> _socket_fd;
   std::atomic<bool> _is_bound;
 
@@ -202,31 +201,31 @@ public:
 
   UdpSocket(UdpSocket&&);
   UdpSocket& operator=(UdpSocket&&);
-  SCU_ALWAYS_INLINE  ~UdpSocket() {
+  SCU_ALWAYS_INLINE ~UdpSocket() override {
     std::ignore = close();
   }
 
-  SCU_ALWAYS_INLINE auto is_open() const noexcept {
+  SCU_ALWAYS_INLINE bool is_open() const noexcept override {
     return _socket_fd.load(std::memory_order_relaxed) >= 0;
   }
 
-  Expected<Success, std::string> open();
+  Expected<Success, std::string> open() override;
 
-  bool close() noexcept;
+  bool close() noexcept override;
 
   Expected<Success, std::string> bind(
     Ipv4 local_ip,
-    Port local_port);
+    Port local_port) override;
 
   Expected<size_t, std::string> send(
     const uint8_t* data,
     size_t size,
     Ipv4 remote_ip,
-    Port remote_port) const;
+    Port remote_port) override;
 
-  Expected<UdpMessageInfo, std::string> receive(uint8_t* data, size_t size) const;
+  Expected<UdpMessageInfo, std::string> receive(uint8_t* data, size_t size) override;
 
-  SCU_ALWAYS_INLINE auto is_bound() const noexcept {
+  SCU_ALWAYS_INLINE bool is_bound() const noexcept override {
     return _is_bound.load(std::memory_order_relaxed);
   }
 #endif

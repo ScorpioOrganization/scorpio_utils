@@ -1,12 +1,15 @@
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <memory>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 #include <variant>
+#include "scorpio_utils/network/datagram_socket.hpp"
 #include "scorpio_utils/network/udp.hpp"
 #include "scorpio_utils/threading/jthread.hpp"
 
@@ -51,6 +54,42 @@ TEST(UdpSocketTest, SendAndReceive) {
   ASSERT_TRUE(send_result.is_ok()) << "Failed to send data: " << send_result.err()->get();
   EXPECT_EQ(send_result.ok()->get(), 11) << "Sent data size should match";
   server_thread.join();
+}
+
+// ScorpioUdp only knows DatagramSocket, so the whole life of a socket has to work through it. Final: code that uses
+// UdpSocket directly keeps its direct calls.
+TEST(UdpSocketTest, WorksThroughTheInterface) {
+  static_assert(std::is_final_v<scorpio_utils::network::UdpSocket>);
+  const std::unique_ptr<scorpio_utils::network::DatagramSocket> sender =
+    std::make_unique<scorpio_utils::network::UdpSocket>();
+  const std::unique_ptr<scorpio_utils::network::DatagramSocket> receiver =
+    std::make_unique<scorpio_utils::network::UdpSocket>();
+  for (const auto& socket : { sender.get(), receiver.get() }) {
+    EXPECT_FALSE(socket->is_open());
+    EXPECT_FALSE(socket->is_bound());
+    ASSERT_TRUE(socket->open().is_ok());
+    EXPECT_TRUE(socket->is_open());
+  }
+  ASSERT_TRUE(sender->bind(scorpio_utils::network::localhost, 14354).is_ok());
+  ASSERT_TRUE(receiver->bind(scorpio_utils::network::localhost, 14355).is_ok());
+  EXPECT_TRUE(receiver->is_bound());
+
+  const std::array<uint8_t, 3> message{ 1, 2, 3 };
+  auto send_result = sender->send(message.data(), message.size(), scorpio_utils::network::localhost, 14355);
+  ASSERT_TRUE(send_result.is_ok()) << send_result.err_value();
+  EXPECT_EQ(send_result.ok_value(), message.size());
+
+  std::array<uint8_t, 512> buffer{ };
+  auto receive_result = receiver->receive(buffer.data(), buffer.size());
+  ASSERT_TRUE(receive_result.is_ok()) << receive_result.err_value();
+  EXPECT_EQ(receive_result.ok_value().byte_count, message.size());
+  EXPECT_EQ(receive_result.ok_value().remote_ip, scorpio_utils::network::localhost);
+  EXPECT_EQ(receive_result.ok_value().remote_port, 14354);
+  EXPECT_TRUE(std::equal(message.begin(), message.end(), buffer.begin()));
+
+  EXPECT_TRUE(receiver->close());
+  EXPECT_FALSE(receiver->is_open());
+  EXPECT_FALSE(receiver->close()) << "Closing twice should report that nothing was open";
 }
 
 TEST(UdpSocketTest, DoubleBind) {

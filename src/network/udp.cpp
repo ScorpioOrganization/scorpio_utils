@@ -99,7 +99,7 @@ SCU_HOT Expected<size_t, std::string> UdpSocket::send(
   const uint8_t* data,
   size_t size,
   Ipv4 remote_ip,
-  Port remote_port) const {
+  Port remote_port) {
   const auto fd = _socket_fd.load(std::memory_order_relaxed);
   if (SCU_UNLIKELY(fd < 0)) {
     return Unexpected("Socket is not valid"s);
@@ -144,7 +144,7 @@ SCU_HOT Expected<size_t, std::string> UdpSocket::send(
 
 SCU_HOT Expected<UdpMessageInfo, std::string> UdpSocket::receive(
   uint8_t* data,
-  size_t size) const {
+  size_t size) {
   const auto fd = _socket_fd.load(std::memory_order_relaxed);
   if (SCU_UNLIKELY(fd < 0)) {
     return Unexpected("Socket is closed"s);
