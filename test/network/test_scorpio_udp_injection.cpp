@@ -14,6 +14,7 @@
 #include "scorpio_udp_threads.hpp"
 #include "scorpio_utils/network/datagram_socket.hpp"
 #include "scorpio_utils/network/scorpio_udp.hpp"
+#include "scorpio_utils/threading/eager_select.hpp"
 
 // ScorpioUdp over a socket it is given. This is the production library with the production clock: only the socket
 // differs, the way another kind of link (e.g. a radio) would plug in.
@@ -58,7 +59,7 @@ struct Link {
   std::shared_ptr<ScorpioUdpStream> server_stream;
 
   // Fatal assertions need a void function, check with HasFatalFailure()
-  void establish() {
+  void start() {
     server->set_auto_accept(true);
     server->set_auto_accept_streams(true);
     ASSERT_TRUE(server->start());
@@ -66,6 +67,10 @@ struct Link {
     ASSERT_TRUE(server->listen(localhost, SERVER_PORT).is_ok());
     client_connection = client->connect(localhost, SERVER_PORT);
     ASSERT_TRUE(client_connection);
+  }
+
+  void establish() {
+    ASSERT_NO_FATAL_FAILURE(start());
     ASSERT_TRUE(wait_until([this] {
         if (auto accepted = server->get_accepted_connection()) {
           server_connection = std::move(*accepted);
@@ -82,7 +87,19 @@ struct Link {
         return server_stream && client_stream->is_active();
     }));
   }
+
+  // The application lets go of everything it has of the server
+  void drop_server() {
+    server_stream.reset();
+    server_connection.reset();
+    server.reset();
+  }
 };
+
+// Nothing of the ScorpioUdp that used the socket is left
+static bool released(const std::weak_ptr<DatagramSocket>& socket) {
+  return wait_until([&] { return socket.expired(); });
+}
 
 class ScorpioUdpInjection : public ::testing::Test {
 protected:
@@ -247,14 +264,7 @@ TEST_F(ScorpioUdpInjection, PanicReleasesSenderWaitingOnAFullQueue) {
   const auto stream =
     link.client_connection->create_stream(2, { 0, ScorpioUdpStream::StreamQoS::Reliability::UNRELIABLE });
   ASSERT_TRUE(stream);
-  // Taken by the server as well: an accepted stream left in the queue keeps its connection and ScorpioUdp alive
-  std::shared_ptr<ScorpioUdpStream> server_stream;
-  ASSERT_TRUE(wait_until([&] {
-      if (auto accepted = link.server_connection->get_accepted_stream()) {
-        server_stream = std::move(*accepted);
-      }
-      return server_stream && stream->is_active();
-  }));
+  ASSERT_TRUE(wait_until([&] { return stream->is_active(); }));
 
   client_socket->block_send();
   std::atomic<size_t> sent{ 0 };
@@ -278,7 +288,6 @@ TEST_F(ScorpioUdpInjection, PanicReleasesSenderWaitingOnAFullQueue) {
   sender.join();
 }
 
-// The queue of accepted connections holds the connection, which holds the ScorpioUdp. A panic has to break that up.
 TEST_F(ScorpioUdpInjection, PanicReleasesAConnectionNobodyTook) {
   auto [client_socket, server_socket] = MemorySocket::create_pair();
   const std::weak_ptr<DatagramSocket> server_socket_weak = server_socket;
@@ -296,6 +305,103 @@ TEST_F(ScorpioUdpInjection, PanicReleasesAConnectionNobodyTook) {
   server_socket.reset();
   EXPECT_TRUE(wait_until([&] { return server_socket_weak.expired(); }));
   std::ignore = connection->close();
+}
+
+// What waits to be taken must not keep alive what it belongs to. The client stays connected in these tests: its
+// leaving would end the connection and hide a server that nobody can reach any more.
+TEST_F(ScorpioUdpInjection, ReleasesAConnectionNobodyTook) {
+  auto [client_socket, server_socket] = MemorySocket::create_pair();
+  const std::weak_ptr<DatagramSocket> server_socket_weak = server_socket;
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  server_socket.reset();
+  ASSERT_NO_FATAL_FAILURE(link.start());
+  ASSERT_TRUE(wait_until([&] { return link.server->available_new_connections() == 1; }));
+
+  link.drop_server();
+  EXPECT_TRUE(released(server_socket_weak));
+}
+
+TEST_F(ScorpioUdpInjection, ReleasesAStreamNobodyTook) {
+  auto [client_socket, server_socket] = MemorySocket::create_pair();
+  const std::weak_ptr<DatagramSocket> server_socket_weak = server_socket;
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  server_socket.reset();
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+  const auto stream =
+    link.client_connection->create_stream(2, { 0, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED });
+  ASSERT_TRUE(wait_until([&] { return link.server_connection->available_accepted_streams() == 1; }));
+
+  link.drop_server();
+  EXPECT_TRUE(released(server_socket_weak));
+}
+
+TEST_F(ScorpioUdpInjection, ReleasesAStreamOfAConnectionNobodyTook) {
+  auto [client_socket, server_socket] = MemorySocket::create_pair();
+  const std::weak_ptr<DatagramSocket> server_socket_weak = server_socket;
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  server_socket.reset();
+  ASSERT_NO_FATAL_FAILURE(link.start());
+  const auto stream =
+    link.client_connection->create_stream(1, { 0, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED });
+  ASSERT_TRUE(wait_until([&] { return stream->is_active(); }));
+
+  link.drop_server();
+  EXPECT_TRUE(released(server_socket_weak));
+}
+
+// A closed queue cannot be read any more, so nobody can take the stream out of it later
+TEST_F(ScorpioUdpInjection, ReleasesAStreamNobodyTookAfterClose) {
+  auto [client_socket, server_socket] = MemorySocket::create_pair();
+  const std::weak_ptr<DatagramSocket> server_socket_weak = server_socket;
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  server_socket.reset();
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+  const auto stream =
+    link.client_connection->create_stream(2, { 0, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED });
+  ASSERT_TRUE(wait_until([&] { return link.server_connection->available_accepted_streams() == 1; }));
+
+  EXPECT_TRUE(link.server_connection->close());
+  link.drop_server();
+  EXPECT_TRUE(released(server_socket_weak));
+}
+
+TEST_F(ScorpioUdpInjection, TakenConnectionKeepsItsScorpioUdp) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_NO_FATAL_FAILURE(link.start());
+  // eager_select() is the other way to take a connection
+  ASSERT_TRUE(wait_until([&] { return link.server->available_new_connections() == 1; }));
+  link.server_connection = scorpio_utils::threading::eager_select(*link.server);
+  ASSERT_TRUE(link.server_connection);
+  EXPECT_EQ(link.server_connection->get_socket(), link.server);
+
+  link.server.reset();
+  link.client_stream =
+    link.client_connection->create_stream(1, { 0, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED });
+  ASSERT_TRUE(wait_until([&] {
+      if (auto accepted = link.server_connection->get_accepted_stream()) {
+        link.server_stream = std::move(*accepted);
+      }
+      return link.server_stream && link.client_stream->is_active();
+  }));
+  ASSERT_TRUE(link.client_stream->send({ 1 }).is_ok());
+  EXPECT_EQ(receive(link.server_stream), std::vector<uint8_t>{ 1 });
+}
+
+TEST_F(ScorpioUdpInjection, TakenStreamKeepsItsConnection) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+  EXPECT_EQ(link.server_stream->get_connection(), link.server_connection);
+
+  link.server_connection.reset();
+  link.server.reset();
+  link.client_connection.reset();
+  link.client.reset();
+  ASSERT_TRUE(link.client_stream->send({ 1 }).is_ok());
+  EXPECT_EQ(receive(link.server_stream), std::vector<uint8_t>{ 1 });
+  ASSERT_TRUE(link.server_stream->send({ 2 }).is_ok());
+  EXPECT_EQ(receive(link.client_stream), std::vector<uint8_t>{ 2 });
 }
 
 TEST_F(ScorpioUdpInjection, PanickedCannotBeUsedAgain) {

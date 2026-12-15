@@ -197,6 +197,19 @@ ScorpioUdp::ScorpioUdp(std::shared_ptr<DatagramSocket> socket, std::shared_ptr<l
 
 ScorpioUdp::~ScorpioUdp() {
   SCU_LOG_INFO(_logger, "ScorpioUdp destructor called");
+  if (_new_connections) {
+    // Connections nobody took use this object without keeping it alive, so their threads have to end first. The queue
+    // cannot grow meanwhile: the processing thread only adds to it while it holds a reference to this object.
+    std::vector<std::shared_ptr<ScorpioUdpConnection>> connections;
+    while (auto connection = _new_connections->receive()) {
+      // All of them at once, close() then waits for one after the other
+      (*connection)->_stop.store(true, std::memory_order_relaxed);
+      connections.push_back(std::move(*connection));
+    }
+    for (const auto& connection : connections) {
+      connection->close();
+    }
+  }
   stop();
   // The only place that joins the threads. The processing thread can hold the last reference and run this itself.
   // Everything it does after that works without the object.
@@ -412,11 +425,6 @@ void ScorpioUdp::processing_thread() {
     }
   } catch (const PanicException&) {
   } catch (const threading::ClosedChannelException&) {
-  }
-  // After a panic: accepted connections nobody took would keep this object alive forever, they hold a reference to it.
-  // Only this thread adds to the queue. Without `self` the object may be gone, and then the queue was empty.
-  if (const auto self = self_weak.lock()) {
-    while (_new_connections->receive()) { }
   }
 }
 
@@ -904,16 +912,17 @@ ScorpioUdpConnection::ScorpioUdpConnection(
   _sequence_number(0),
   _panic(false),
   _state(State::NEW),
-  _parent(std::move(parent)),
+  _parent_raw(parent.get()),
+  _parent(is_dialer ? std::move(parent) : nullptr),
   _auto_accept_stream(false),
   _stop(false),
-  _time_provider(_parent->_time_provider),
+  _time_provider(_parent_raw->_time_provider),
   _last_received_packet_time(_time_provider->get_time()),
   _received_packet_count{0},
   _received_heartbeat_count{0},
   _send_heartbeat_count{0},
   _send_partial_heartbeat_count{0},
-  _logger(_parent->_logger),
+  _logger(_parent_raw->_logger),
   _retransmission_count(0),
   _received_bytes(0),
   _send_bytes(0),
@@ -928,7 +937,7 @@ ScorpioUdpConnection::ScorpioUdpConnection(
   // after construction), so filling the epoch table here is not racy.
   static_assert(max_streams_count % sizeof(uint64_t) == 0, "Epoch seeding assumes 8-epoch chunks");
   for (size_t i = 0; i < max_streams_count; i += sizeof(uint64_t)) {
-    const auto random_value = SCU_AS(uint64_t, _parent->get_random_number());
+    const auto random_value = SCU_AS(uint64_t, _parent_raw->get_random_number());
     for (size_t j = 0; j < sizeof(uint64_t); ++j) {
       _streams_epoch[i + j].store(SCU_AS(StreamEpoch, random_value >> (j * 8)), std::memory_order_relaxed);
     }
@@ -1605,7 +1614,7 @@ void ScorpioUdpConnection::processing_thread() {
     self_weak = weak_from_this();
     while (SCU_LIKELY((self = self_weak.lock()) && !_stop.load(std::memory_order_relaxed)) &&
       _state.load(std::memory_order_relaxed) == State::NEW) {
-      if (SCU_UNLIKELY(!_parent->is_running())) {
+      if (SCU_UNLIKELY(!_parent_raw->is_running())) {
         // The socket died before this connection was ever dispatched - nothing can
         // move it out of NEW anymore, so fail it instead of spinning forever.
         panic_soft("Socket stopped before the connection was established");
@@ -1751,10 +1760,10 @@ auto ScorpioUdpConnection::generate_packets(
 bool ScorpioUdpConnection::send(
   Code code, const std::vector<uint8_t>& data, std::optional<StreamNumber> stream_number,
   std::optional<std::reference_wrapper<std::atomic<size_t>>> sequence_number) {
-  if (SCU_UNLIKELY(!_parent->is_running())) {
+  if (SCU_UNLIKELY(!_parent_raw->is_running())) {
     return false;
   }
-  if (SCU_UNLIKELY(!_parent->send(stream_number,
+  if (SCU_UNLIKELY(!_parent_raw->send(stream_number,
     sequence_number.value_or(std::ref(_sequence_number)).get(),
     code, _remote_ip, _remote_port, data))) {
     SCU_LOG_ERROR(_logger, "Failed to send packet to {}:{}", _remote_ip.str(), _remote_port);
@@ -1765,12 +1774,12 @@ bool ScorpioUdpConnection::send(
 }
 
 bool ScorpioUdpConnection::send(std::vector<uint8_t>&& packet) {
-  if (SCU_UNLIKELY(!_parent->is_running())) {
+  if (SCU_UNLIKELY(!_parent_raw->is_running())) {
     SCU_LOG_ERROR(_logger, "Failed to send packet because parent socket is not running");
     return false;
   }
   const auto packet_size = packet.size();
-  if (SCU_UNLIKELY(!_parent->send(_remote_ip, _remote_port, std::move(packet)))) {
+  if (SCU_UNLIKELY(!_parent_raw->send(_remote_ip, _remote_port, std::move(packet)))) {
     SCU_LOG_ERROR(_logger, "Failed to send packet to {}:{}", _remote_ip.str(), _remote_port);
     return false;
   }
@@ -1848,7 +1857,7 @@ std::shared_ptr<ScorpioUdpStream> ScorpioUdpConnection::create_stream(
   StreamNumber stream_id,
   ScorpioUdpStream::StreamQoS qos) {
   SCU_ASSERT(qos.is_supported(), "UNRELIABLE_LATEST_ONLY and RELIABLE_UNORDERED streams are not supported");
-  if (SCU_UNLIKELY(!_parent->is_running())) {
+  if (SCU_UNLIKELY(!_parent_raw->is_running())) {
     return std::shared_ptr<ScorpioUdpStream>();
   }
   bool expected = false;
@@ -1886,19 +1895,20 @@ ScorpioUdpStream::ScorpioUdpStream(
   _created_by_peer(created_by_peer),
   _creation_time(parent->_time_provider->get_time()),
   _sent_history(stream_qos.is_reliable() ? stream_qos.depth_value() + SCU_UDP_QOS_DEPTH_SAFETY_BUFFER : 0),
-  _parent(std::move(parent)),
+  _parent_raw(parent.get()),
+  _parent(created_by_peer ? nullptr : std::move(parent)),
   _sequence_number(0),
   _least_non_delivered_seq_number(0),
   _state(State::NEW),
   _creation_tries(0),
   _activated(false),
   _orderer(stream_qos.depth_value() + SCU_UDP_QOS_DEPTH_SAFETY_BUFFER),
-  _logger(_parent->_logger),
+  _logger(_parent_raw->_logger),
   _partial_data(std::in_place_index_t<0>{ }),
   _sequence_complement(0),
   _last_greatest_sequence_number(0),
   _stuck_resend_since(),
-  _last_heartbeat_time(_parent->_time_provider->get_time()),
+  _last_heartbeat_time(_parent_raw->_time_provider->get_time()),
   _closing_since(0),
   _duplicate_count(0),
   _out_of_history_drop_count(0),
@@ -1912,31 +1922,31 @@ ScorpioUdpStream::ScorpioUdpStream(
 }
 
 ScorpioUdpStream::~ScorpioUdpStream() {
-  SCU_ASSERT(_parent->_stream_exists[_stream_number], "Stream existence was not claimed properly");
+  SCU_ASSERT(_parent_raw->_stream_exists[_stream_number], "Stream existence was not claimed properly");
   close();
   const size_t mask_index = _stream_number >> 6;
   const size_t mask_position_mask = 1UL << (_stream_number & 63);
   const size_t mask_level2_index = mask_index >> 6;
   const size_t mask_level2_position_mask = 1UL << (mask_index & 63);
   {
-    std::lock_guard lock(_parent->_streams_mask_write_mutex);
-    uint64_t current_state = _parent->_streams_mask[mask_index].load(std::memory_order_relaxed);
+    std::lock_guard lock(_parent_raw->_streams_mask_write_mutex);
+    uint64_t current_state = _parent_raw->_streams_mask[mask_index].load(std::memory_order_relaxed);
     // A stream destroyed before it was activated (its connection closed first, or it failed while being
     // activated) never set its mask bits
     if (_activated && (current_state & ~mask_position_mask) == 0) {
-      current_state = _parent->_streams_mask_level_2[mask_level2_index].load(std::memory_order_relaxed);
+      current_state = _parent_raw->_streams_mask_level_2[mask_level2_index].load(std::memory_order_relaxed);
       do {
         SCU_ASSERT(current_state & mask_level2_position_mask,
          "Stream level 2 mask bit was already cleared on destruction");
-      } while (!_parent->_streams_mask_level_2[mask_level2_index].compare_exchange_weak(current_state,
+      } while (!_parent_raw->_streams_mask_level_2[mask_level2_index].compare_exchange_weak(current_state,
        current_state & ~mask_level2_position_mask,
          std::memory_order_relaxed,
          std::memory_order_relaxed));
-      current_state = _parent->_streams_mask[mask_index].load(std::memory_order_relaxed);
+      current_state = _parent_raw->_streams_mask[mask_index].load(std::memory_order_relaxed);
     }
     while (_activated) {
       SCU_ASSERT(current_state & mask_position_mask, "Stream mask bit was already cleared on destruction");
-      if (_parent->_streams_mask[mask_index].compare_exchange_weak(current_state,
+      if (_parent_raw->_streams_mask[mask_index].compare_exchange_weak(current_state,
         current_state & ~mask_position_mask,
           std::memory_order_relaxed,
           std::memory_order_relaxed)) {
@@ -1944,12 +1954,12 @@ ScorpioUdpStream::~ScorpioUdpStream() {
       }
     }
   }
-  // Deliberately not touching _parent->_streams[_stream_number] here: destructors
+  // Deliberately not touching _parent_raw->_streams[_stream_number] here: destructors
   // run on arbitrary application threads and the weak_ptr objects in _streams may
   // only be accessed from the connection processing thread (get_stream cleans up
   // expired entries there). The expired weak_ptr left behind is harmless.
   bool expected = true;
-  while (!_parent->_stream_exists[_stream_number].compare_exchange_weak(
+  while (!_parent_raw->_stream_exists[_stream_number].compare_exchange_weak(
     expected,
     false,
     std::memory_order_relaxed,
@@ -1961,7 +1971,7 @@ bool ScorpioUdpStream::close() {
   while (state() <= State::CREATED) {
     // Stored before the CAS so the CLOSING state is never observable with a stale
     // (zero) timestamp - update() would time the stream out immediately otherwise.
-    _closing_since.store(_parent->_time_provider->get_time(), std::memory_order_relaxed);
+    _closing_since.store(_parent_raw->_time_provider->get_time(), std::memory_order_relaxed);
     if (_state.compare_exchange_strong(
         expected,
         State::CLOSING,
@@ -1982,7 +1992,7 @@ SCU_HOT Expected<Success, StreamSendError> ScorpioUdpStream::send(Code code, con
     SCU_LOG_ERROR(_logger, "Attempted to send on inactive stream state: {}", magic_enum::enum_name(state()));
     return StreamSendError::INACTIVE;
   }
-  if (SCU_UNLIKELY(!_parent->is_alive())) {
+  if (SCU_UNLIKELY(!_parent_raw->is_alive())) {
     SCU_LOG_ERROR(_logger, "Attempted to send on stream {} whose connection is dead", _stream_number);
     return StreamSendError::SEND_FAILED;
   }
@@ -2009,7 +2019,7 @@ SCU_HOT Expected<Success, StreamSendError> ScorpioUdpStream::send(Code code, con
       return StreamSendError::BUFFER_FULL;
     }
   }
-  auto packets = _parent->generate_packets(
+  auto packets = _parent_raw->generate_packets(
     code,
     data,
     _stream_number,
@@ -2027,12 +2037,12 @@ SCU_HOT Expected<Success, StreamSendError> ScorpioUdpStream::send(Code code, con
       _sent_history[seq % _sent_history.size()] = SentPacket{
         /*.data           = */ packet,
         /*.seq            = */ seq,
-        /*.last_send_time = */ _parent->_time_provider->get_time(),
+        /*.last_send_time = */ _parent_raw->_time_provider->get_time(),
       };
     }
     SCU_LOG_TRACE(_logger, "Sending packet on stream {}: seq {} (packets left: {})", _stream_number, seq,
       parse_header(packet).ok_value().frames_left.value_or(32767));
-    if (SCU_UNLIKELY(!_parent->send(std::move(packet)))) {
+    if (SCU_UNLIKELY(!_parent_raw->send(std::move(packet)))) {
       return StreamSendError::SEND_FAILED;
     }
     ++seq;
@@ -2054,7 +2064,7 @@ SCU_COLD void ScorpioUdpStream::panic(std::string&& message) {
   SCU_LOG_FATAL(_logger, "Stream {} panic: {}", _stream_number, message);
   _panic_message = std::move(message);
   _panic_count.fetch_add(1, std::memory_order_relaxed);
-  _last_panic_time.store(_parent->_time_provider->get_time(), std::memory_order_relaxed);
+  _last_panic_time.store(_parent_raw->_time_provider->get_time(), std::memory_order_relaxed);
   _state.store(State::ERROR, std::memory_order_release);
 }
 
@@ -2066,14 +2076,14 @@ void ScorpioUdpStream::send_create_packet() {
   packet.resize(minimal_size);
   packet[0] = AS_BYTE(Code::CreateStreamSubCommands::CREATE);
   size_t offset = 1;
-  SCU_DO_AND_ASSERT(host_to_network(_parent->_connection_id, packet,
+  SCU_DO_AND_ASSERT(host_to_network(_parent_raw->_connection_id, packet,
                                        offset), "Failed to convert connection ID to network format");
   SCU_DO_AND_ASSERT(host_to_network(_stream_number, packet,
                                        offset), "Failed to convert stream number to network format");
   SCU_DO_AND_ASSERT(host_to_network(_stream_epoch, packet,
                                        offset), "Failed to convert stream epoch to network format");
   serialize_qos(_stream_qos, packet, offset);
-  _parent->send_or_panic(Code::CREATE_STREAM, packet, "Failed to send CREATE_STREAM command");
+  _parent_raw->send_or_panic(Code::CREATE_STREAM, packet, "Failed to send CREATE_STREAM command");
 }
 
 void ScorpioUdpStream::connected() {
@@ -2083,7 +2093,7 @@ void ScorpioUdpStream::connected() {
     State::CREATED,
     std::memory_order_relaxed,
     std::memory_order_relaxed)) {
-    _last_heartbeat_time.store(_parent->_time_provider->get_time(), std::memory_order_relaxed);
+    _last_heartbeat_time.store(_parent_raw->_time_provider->get_time(), std::memory_order_relaxed);
   }
 }
 
@@ -2105,7 +2115,7 @@ bool ScorpioUdpStream::send_close_packet() {
     sizeof(StreamEpoch));
   packet[0] = AS_BYTE(Code::CloseStreamSubCommands::CLOSE);
   size_t offset = 1;
-  SCU_DO_AND_ASSERT(host_to_network(_parent->_connection_id, packet,
+  SCU_DO_AND_ASSERT(host_to_network(_parent_raw->_connection_id, packet,
                                        offset), "Failed to convert connection ID to network format");
   SCU_DO_AND_ASSERT(host_to_network<StreamNumber>(_stream_number, packet,
                                        offset), "Failed to convert stream number to network format");
@@ -2117,7 +2127,7 @@ bool ScorpioUdpStream::send_close_packet() {
 void ScorpioUdpStream::update() {
   switch (state()) {
     case State::CREATING: {
-        if (_parent->_time_provider->get_time() - _creation_time > SCU_UDP_CREATE_RETRY_PERIOD) {
+        if (_parent_raw->_time_provider->get_time() - _creation_time > SCU_UDP_CREATE_RETRY_PERIOD) {
           SCU_LOG_ERROR(_logger, "Stream creation failed after {} ms",
                         SCU_UDP_CREATE_RETRY_PERIOD / 1'000'000);
           _state.store(State::ERROR, std::memory_order_relaxed);
@@ -2127,7 +2137,7 @@ void ScorpioUdpStream::update() {
       } break;
     case State::CREATED: {
         if (_stream_qos.is_reliable()) {
-          if (sat_sub(_parent->_time_provider->get_time(), _last_heartbeat_time.load(std::memory_order_relaxed)) >
+          if (sat_sub(_parent_raw->_time_provider->get_time(), _last_heartbeat_time.load(std::memory_order_relaxed)) >
             SCU_UDP_TIMEOUT) {
             SCU_LOG_ERROR(_logger, "Stream {} heartbeat timeout", _stream_number);
             _state.store(State::ERROR, std::memory_order_relaxed);
@@ -2137,7 +2147,7 @@ void ScorpioUdpStream::update() {
         }
       } break;
     case State::CLOSING: {
-        if (sat_sub(_parent->_time_provider->get_time(), _closing_since.load(std::memory_order_relaxed)) >
+        if (sat_sub(_parent_raw->_time_provider->get_time(), _closing_since.load(std::memory_order_relaxed)) >
           SCU_UDP_TIMEOUT) {
           // The peer never answered the close. Fail the stream instead of retrying
           // forever - a live stream object pins its stream number, which would make
@@ -2154,7 +2164,7 @@ void ScorpioUdpStream::update() {
 
 void ScorpioUdpStream::remove_expired_unreliable_data() {
   auto& partial_data = std::get<1>(_partial_data);
-  const auto current_time = _parent->_time_provider->get_time();
+  const auto current_time = _parent_raw->_time_provider->get_time();
   std::vector<size_t> to_remove;
   to_remove.reserve(partial_data.received_frames.size());
   for (const auto& [seq_number, data] : partial_data.received_frames) {
@@ -2182,7 +2192,7 @@ void ScorpioUdpStream::handle_data_packet(const MessageHeader& header, UdpData&&
         packet_epoch, _stream_epoch);
       return;
     }
-    _parent->_last_received_packet_time.store(_parent->_time_provider->get_time(), std::memory_order_relaxed);
+    _parent_raw->_last_received_packet_time.store(_parent_raw->_time_provider->get_time(), std::memory_order_relaxed);
     const auto seq_number = get_packet_number(header.seq_number.value());
     SCU_LOG_TRACE(_logger, "Processing ordered packet on stream {}: seq {}", _stream_number, seq_number);
     switch (_orderer.add(seq_number, { header, std::move(data.data) })) {
@@ -2214,7 +2224,7 @@ void ScorpioUdpStream::handle_data_packet(const MessageHeader& header, UdpData&&
       }
     }
   } else {
-    _parent->_last_received_packet_time.store(_parent->_time_provider->get_time(), std::memory_order_relaxed);
+    _parent_raw->_last_received_packet_time.store(_parent_raw->_time_provider->get_time(), std::memory_order_relaxed);
     if (header.is_first && !header.frames_left.has_value()) {
       _receive.send<true>(std::vector<uint8_t>(
         data.data.begin() + SCU_AS(int64_t, header.data_offset),
@@ -2227,7 +2237,7 @@ void ScorpioUdpStream::handle_data_packet(const MessageHeader& header, UdpData&&
     auto inserted_val = partial_data.received_frames.emplace(
       seq_number,
       UnreliableData{
-      /*.receive_time = */ _parent->_time_provider->get_time(),
+      /*.receive_time = */ _parent_raw->_time_provider->get_time(),
       /*.header       = */ header,
       /*.data         = */ std::move(data.data)
       }
@@ -2430,7 +2440,7 @@ void ScorpioUdpStream::handle_heartbeat_data(const std::vector<uint8_t>& data, s
   std::atomic_thread_fence(std::memory_order_acquire);
   std::lock_guard lock(_sent_history_mutex);
   const auto sequence_number = _sequence_number.load(std::memory_order_relaxed);
-  const auto now = _parent->_time_provider->get_time();
+  const auto now = _parent_raw->_time_provider->get_time();
   const auto previous_least = _least_non_delivered_seq_number.load(std::memory_order_relaxed);
   // 'cursor' walks the peer's reported ranges as a fully-widened sequence number.
   size_t cursor = least_significant_bytes_to_val(previous_least, end);
@@ -2489,8 +2499,8 @@ void ScorpioUdpStream::handle_heartbeat_data(const std::vector<uint8_t>& data, s
       }
       SCU_LOG_TRACE(_logger, "Resending packet with sequence number {} on stream {}", i, _stream_number);
       packet->last_send_time = now;
-      _parent->_retransmission_count.fetch_add(1, std::memory_order_relaxed);
-      if (SCU_UNLIKELY(!_parent->send(clone(packet->data)))) {
+      _parent_raw->_retransmission_count.fetch_add(1, std::memory_order_relaxed);
+      if (SCU_UNLIKELY(!_parent_raw->send(clone(packet->data)))) {
         panic("Failed to resend packet (maybe connection or socket is closed?)");
         return ResendResult::FAILED;
       }
@@ -2597,31 +2607,31 @@ void ScorpioUdpStream::handle_heartbeat_data(const std::vector<uint8_t>& data, s
     ++it;
   }
   // Everything is fine, set last heartbeat time to now so we don't panic the stream for timeout
-  _last_heartbeat_time.store(_parent->_time_provider->get_time(), std::memory_order_relaxed);
+  _last_heartbeat_time.store(_parent_raw->_time_provider->get_time(), std::memory_order_relaxed);
 }
 
 void ScorpioUdpStream::activate_stream() {
-  static_assert(sizeof(decltype(_parent->_streams_mask)::value_type) == sizeof(uint64_t),
+  static_assert(sizeof(decltype(_parent_raw->_streams_mask)::value_type) == sizeof(uint64_t),
     "Streams mask must be 64-bit");
-  static_assert(sizeof(decltype(_parent->_streams_mask_level_2)::value_type) == sizeof(uint64_t),
+  static_assert(sizeof(decltype(_parent_raw->_streams_mask_level_2)::value_type) == sizeof(uint64_t),
                 "Streams mask must be 64-bit");
   const size_t mask_index = _stream_number >> 6;
   const size_t mask_position_mask = 1UL << (_stream_number & 63);
   const size_t mask_level2_index = mask_index >> 6;
   const size_t mask_level2_position_mask = 1UL << (mask_index & 63);
-  std::lock_guard lock(_parent->_streams_mask_write_mutex);
-  uint64_t current_state = _parent->_streams_mask[mask_index].load(std::memory_order_relaxed);
+  std::lock_guard lock(_parent_raw->_streams_mask_write_mutex);
+  uint64_t current_state = _parent_raw->_streams_mask[mask_index].load(std::memory_order_relaxed);
   do {
     SCU_ASSERT((current_state & mask_position_mask) == 0, "Stream mask bit is already set");
-  } while (!_parent->_streams_mask[mask_index].compare_exchange_weak(current_state,
+  } while (!_parent_raw->_streams_mask[mask_index].compare_exchange_weak(current_state,
     current_state | mask_position_mask,
       std::memory_order_relaxed,
       std::memory_order_relaxed));
-  current_state = _parent->_streams_mask_level_2[mask_level2_index].load(std::memory_order_relaxed);
-  while (!_parent->_streams_mask_level_2[mask_level2_index].compare_exchange_weak(current_state,
+  current_state = _parent_raw->_streams_mask_level_2[mask_level2_index].load(std::memory_order_relaxed);
+  while (!_parent_raw->_streams_mask_level_2[mask_level2_index].compare_exchange_weak(current_state,
     current_state | mask_level2_position_mask,
       std::memory_order_relaxed,
       std::memory_order_relaxed)) { }
   _activated = true;
-  _parent->_streams[_stream_number] = weak_from_this();
+  _parent_raw->_streams[_stream_number] = weak_from_this();
 }
