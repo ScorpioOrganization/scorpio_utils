@@ -66,6 +66,12 @@
 #ifndef SCU_UDP_STUCK_RESEND_TRACK_LIMIT
 #define SCU_UDP_STUCK_RESEND_TRACK_LIMIT (4096)
 #endif
+// How many accepted connections (per ScorpioUdp) and accepted streams (per connection) can wait for the application to
+// take them. While the queue is full the peer gets no answer, its request is repeated every heartbeat and succeeds once
+// there is room.
+#ifndef SCU_UDP_ACCEPT_QUEUE_SIZE
+#define SCU_UDP_ACCEPT_QUEUE_SIZE (1024)
+#endif
 
 namespace scorpio_utils::network {
 struct UdpData {
@@ -507,7 +513,7 @@ private:
   std::array<std::atomic<StreamEpoch>, max_streams_count> _streams_epoch;
   // Accepted streams nobody took yet. Declared after everything a stream uses of its connection when it is destroyed
   // (the masks, _stream_exists), because the ones still in here are destroyed together with the connection.
-  threading::Channel<std::shared_ptr<ScorpioUdpStream>, 1024> _new_streams;
+  threading::Channel<std::shared_ptr<ScorpioUdpStream>, SCU_UDP_ACCEPT_QUEUE_SIZE> _new_streams;
   std::thread _processing_thread;
   bool connected();
   std::shared_ptr<ScorpioUdpStream> get_stream(StreamNumber);
@@ -699,7 +705,8 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
   // by the socket processing thread.
   std::unordered_map<std::pair<Ipv4, Port>, int64_t> _unknown_connection_reply_times;
   std::mutex _panic_mutex;
-  std::unique_ptr<threading::Channel<std::shared_ptr<ScorpioUdpConnection>>> _new_connections;
+  std::unique_ptr<threading::Channel<std::shared_ptr<ScorpioUdpConnection>,
+    SCU_UDP_ACCEPT_QUEUE_SIZE>> _new_connections;
   threading::Channel<UdpData, 1024 * 16> _sender_channel;
   // Control packets (everything except STREAM_DATA) bypass the bulk-data queue and
   // are always drained first by the sender thread. Under saturation this keeps

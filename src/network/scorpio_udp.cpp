@@ -486,6 +486,11 @@ void ScorpioUdp::handle_connect_packet(const MessageHeader& header, const UdpDat
                         udp_data.ip, udp_data.port,
               connect_data, "Failed to send ALREADY_CONNECTED response");
           }
+        } else if (_auto_accept.load(std::memory_order_relaxed) && _new_connections->is_full()) {
+          // Never wait for room here: that would stop this thread, and it holds a reference to this object. No answer
+          // makes the peer repeat its CONNECT. Only this thread adds to the queue, so the room cannot vanish.
+          SCU_LOG_WARNING(_logger, "Ignoring CONNECT from {}:{}, the application has not taken {} accepted connections",
+            udp_data.ip.str(), udp_data.port, _new_connections->size());
         } else if (_auto_accept.load(std::memory_order_relaxed)) {
           std::shared_ptr<ScorpioUdpConnection> new_connection(new ScorpioUdpConnection(
                       udp_data.ip, udp_data.port, connection_id, false, shared_from_this()));
@@ -1047,6 +1052,11 @@ void ScorpioUdpConnection::create_stream_packet_handler(const MessageHeader& hea
           }
         } else if (!(_auto_accept_stream.load(std::memory_order_relaxed) && qos_opt->is_supported())) {
           response_code = Code::CreateStreamSubCommands::REJECT;
+        } else if (_new_streams.is_full()) {
+          // Never wait for room here: that would stop this thread, and it holds a reference to this connection. No
+          // answer makes the peer repeat its CREATE. Only this thread adds to the queue, so the room cannot vanish.
+          SCU_LOG_WARNING(_logger, "Ignoring CREATE for stream {}, the application has not taken {} accepted streams",
+            stream_number, _new_streams.size());
         } else if (_stream_exists[stream_number].compare_exchange_strong(
             expected,
             true,

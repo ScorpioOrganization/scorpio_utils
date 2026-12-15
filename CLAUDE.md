@@ -69,12 +69,12 @@ The tests plug in their own sockets the same way, all in [test/network/](test/ne
 | Socket | Used by | What it does |
 |---|---|---|
 | `UdpSocket` | `test_udp`, `test_scorpio_udp` | Real loopback UDP |
-| `MemorySocket` | `test_scorpio_udp_injection` | Two sockets joined in memory, can lose every n-th packet or fail |
+| `MemorySocket` | `test_scorpio_udp_injection`, `test_scorpio_udp_accept_queue` | Two sockets joined in memory, can lose every n-th packet or fail |
 | `SimulatedSocket` | `test_udp`, `test_scorpio_udp_mock` | In-process network with addresses and 10-100 ms of random delay (so reordering), no loss |
 | `GmockSocket` | `test_scorpio_udp_gmock` | gmock expectations; compiled with `-std=gnu++17` because gmock needs it |
 | `ScriptedSocket` | `test_scorpio_udp_framework` | Send and receive queues, so tests script the traffic packet by packet |
 
-The clock is still chosen at compile time. `SCORPIO_UTILS_MOCK_TIME=1` swaps the production `LazyTimeProvider` for `MockTimeProvider` in [scorpio_udp.hpp](include/scorpio_utils/network/scorpio_udp.hpp) and exposes `generate_packets()`, so time-dependent logic (heartbeats, timeouts, retries) is driven by test code. The test library `network_mock_time` is built that way for the gmock and framework tests; the other tests link the production sources (`network_sanitized`). When editing ScorpioUdp code, make sure both builds compile and pass.
+The clock is still chosen at compile time. `SCORPIO_UTILS_MOCK_TIME=1` swaps the production `LazyTimeProvider` for `MockTimeProvider` in [scorpio_udp.hpp](include/scorpio_utils/network/scorpio_udp.hpp) and exposes `generate_packets()`, so time-dependent logic (heartbeats, timeouts, retries) is driven by test code. The test library `network_mock_time` is built that way for the gmock, framework and accept queue tests; the other tests link the production sources (`network_sanitized`). When editing ScorpioUdp code, make sure both builds compile and pass.
 
 Compile-time tunables that govern ScorpioUDP behavior (override via `target_compile_definitions` if needed):
 
@@ -86,6 +86,7 @@ SCU_UDP_HEARTBEAT_PERIOD             = 50'000'000  (ns)
 SCU_UDP_TIMEOUT                      = 5'000'000'000
 SCU_UDP_CREATE_RETRY_PERIOD          = 5'000'000'000
 SCU_UDP_IDLE_MAX_SLEEP               = 1'000'000  (ns, longest poll sleep of the ScorpioUdp threads while idle)
+SCU_UDP_ACCEPT_QUEUE_SIZE            = 1024  (accepted connections / streams waiting to be taken, no answer to the peer while full)
 ```
 
 Only `~ScorpioUdp` joins the threads of a ScorpioUdp. `ScorpioUdp::stop()` just tells them to end and wakes them
@@ -98,6 +99,8 @@ A stream keeps its connection alive and a connection its ScorpioUdp (`_parent`),
 it. What waits in a queue inside the library must never own what the queue belongs to, or nothing is released any more.
 So accepted connections and streams have just `_parent_raw` until `hand_out()` gives them to the application, and the
 ones nobody takes are closed by `~ScorpioUdp` / destroyed with their connection. Library code uses `_parent_raw`.
+For the same reason a library thread must not wait for the application: it holds a reference meanwhile. A request that
+finds the accept queue full stays unanswered and the peer repeats it (`network_mock_time` has a queue of 8 to test that).
 
 ScorpioUdp measures its heartbeats and timeouts on the monotonic clock (its shared `LazyTimeProvider` uses
 `Clock::MONOTONIC`), so a step of the system time cannot fake or delay a timeout; no time goes on the wire.
