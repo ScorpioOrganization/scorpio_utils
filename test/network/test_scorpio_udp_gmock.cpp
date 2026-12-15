@@ -44,7 +44,6 @@ using testing::_;
   Ipv4 ip(4, 3, 2, 1); \
   Port port = 1234; \
   Signal stop; \
-  Signal closed; \
   auto time_provider = ScorpioUdp::get_time_provider(); \
   EXPECT_CALL(socket, open()) \
   .Times(1) \
@@ -57,9 +56,8 @@ using testing::_;
   .WillOnce(Return(Success::instance())); \
   EXPECT_CALL(socket, close()) \
   .Times(1) \
-  .WillOnce([&stop, &closed] { \
+  .WillOnce([&stop] { \
       stop.notify_one(); \
-      closed.notify_one(); \
       return true; \
   }); \
   EXPECT_CALL(socket, is_open()) \
@@ -77,14 +75,17 @@ using testing::_;
 // timeout never fires on its own, so the thread would park forever holding that
 // reference and ~ScorpioUdp (which calls socket.close()) would never run. Keep
 // ticking mock time so the thread keeps returning from eager_select, drops the
-// reference and runs teardown, then wait until close() is actually observed instead
-// of relying on a fixed sleep (which is what made this flaky on CI).
+// reference and runs teardown, until the ScorpioUdp has let go of the socket. Its destructor
+// joins the threads that use the socket first, so nothing calls the mock (or uses `stop`,
+// which lives on the stack of the test) after that. close() alone is too early to return:
+// the receiver thread may not even have called receive() yet.
 #define CLOSE_SCORPIO_UDP \
   scorpio_udp.reset(); \
-  for (int _close_wait = 0; _close_wait < 5000 && !closed.try_take(); ++_close_wait) { \
+  for (int _close_wait = 0; _close_wait < 5000 && socket_ptr.use_count() != 1; ++_close_wait) { \
     time_provider->advance_time(SCU_UDP_HEARTBEAT_PERIOD); \
     std::this_thread::sleep_for(std::chrono::milliseconds(1)); \
-  }
+  } \
+  EXPECT_EQ(socket_ptr.use_count(), 1) << "ScorpioUdp was not destroyed"
 
 TEST(ScorpioUdpGmock, Listen) {
   SOCKET_COMMON_SETUP;
