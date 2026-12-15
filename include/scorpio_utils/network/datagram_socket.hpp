@@ -1,3 +1,21 @@
+/*
+ * scorpio_utils - Scorpio Utility Library for C++
+ * Copyright (C) 2026 Igor Zaworski
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
 #pragma once
 
 #include <cstddef>
@@ -23,7 +41,10 @@ struct UdpMessageInfo {
  * What ScorpioUdp relies on:
  * - A datagram may be lost, duplicated or reordered, but never arrives truncated, merged or corrupted. Datagrams of up
  *   to SCU_UDP_MAX_PACKET_SIZE bytes must fit: a link with smaller frames splits and joins them itself.
- * - `receive()` runs on one thread and `send()` on another, while any thread may call `is_open()` and `close()`.
+ * - `receive()` runs on one thread and `send()` on another, while any thread may call the other functions, except
+ *   `open()`, which comes first. `bind()` in particular is called while `receive()` already waits, so it must not need
+ *   a lock that `receive()` holds meanwhile.
+ * - Nothing throws: an exception would end the process.
  * - `Ipv4` and `Port` only identify a peer. A link without IP addresses maps its own node ids to them; the address
  *   `receive()` reports must work as the target of `send()`.
  * - One object serves one ScorpioUdp, which opens it in `start()`, binds it in `listen()` and closes it when it stops.
@@ -41,8 +62,8 @@ public:
   virtual Expected<Success, std::string> open() = 0;
 
   /**
-   * Closes the socket. A `receive()` blocked on another thread must return an error soon after: ScorpioUdp joins that
-   * thread when it stops.
+   * Closes the socket and forgets its binding. A `receive()` or `send()` blocked on another thread must return soon
+   * after, `receive()` with an error: ScorpioUdp joins those threads when it stops.
    * \return false when the socket was not open.
    */
   virtual bool close() noexcept = 0;
@@ -53,7 +74,7 @@ public:
   /**
    * Sends one datagram.
    * \return `size`, also when a passing problem (full buffers, link down for a moment) lost the datagram: ScorpioUdp
-   * retransmits what matters. An error is final, ScorpioUdp panics and stops.
+   * retransmits what matters. An error is final, ScorpioUdp panics and stops. Any other count fails an assertion.
    */
   virtual Expected<size_t, std::string> send(
     const uint8_t* data,

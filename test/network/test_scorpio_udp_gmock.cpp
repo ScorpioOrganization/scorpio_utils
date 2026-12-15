@@ -10,6 +10,7 @@
 #endif
 #include "scorpio_utils/network/scorpio_udp.hpp"
 #include "gmock_socket.hpp"
+#include "scorpio_udp_threads.hpp"
 
 using std::literals::string_literals::operator""s;
 using scorpio_utils::network::ScorpioUdp;
@@ -31,6 +32,11 @@ using testing::Le;
 using testing::AtMost;
 using testing::AtLeast;
 using testing::_;
+
+// ScorpioUdp shares the socket and lets go of it on its own thread, a moment after close(). gmock reports a mock that
+// is still alive at exit as leaked, so wait for that.
+[[maybe_unused]] static auto* const scorpio_udp_threads_environment =
+  ::testing::AddGlobalTestEnvironment(new WaitForScorpioUdpThreads());
 
 #define SOCKET_COMMON_SETUP \
   const auto socket_ptr = std::make_shared<GmockSocket>(); \
