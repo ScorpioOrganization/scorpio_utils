@@ -23,6 +23,6 @@ public:
   MOCK_METHOD(Result<scorpio_utils::Success>, open, (), (override));
   MOCK_METHOD(bool, close, (), (noexcept, override));
   MOCK_METHOD(Result<scorpio_utils::Success>, bind, (Ipv4 local_ip, Port local_port), (override));
-  MOCK_METHOD(Result<size_t>, send, (const uint8_t* data, size_t size, Ipv4 remote_ip, Port remote_port), (override));
-  MOCK_METHOD(Result<UdpMessageInfo>, receive, (uint8_t* data, size_t size), (override));
+  MOCK_METHOD(Result<size_t>, send, (const uint8_t * data, size_t size, Ipv4 remote_ip, Port remote_port), (override));
+  MOCK_METHOD(Result<UdpMessageInfo>, receive, (uint8_t * data, size_t size), (override));
 };
