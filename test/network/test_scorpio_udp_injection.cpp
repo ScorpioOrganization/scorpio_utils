@@ -104,6 +104,51 @@ static bool released(const std::weak_ptr<DatagramSocket>& socket) {
   return wait_until([&] { return socket.expired(); });
 }
 
+static auto connection_threads() {
+  const auto names = scorpio_udp_thread_names();
+  return std::count(names.begin(), names.end(), "sudp_conn");
+}
+
+// Creates streams on a thread of its own until the connection gives no more
+class StreamCreator {
+  std::vector<std::shared_ptr<ScorpioUdpStream>> _streams;
+  std::atomic<size_t> _created{ 0 };
+  std::atomic<bool> _stop{ false };
+  std::thread _thread;
+
+public:
+  explicit StreamCreator(std::shared_ptr<ScorpioUdpConnection> connection)
+  : _thread([this, connection = std::move(connection)] {
+        while (!_stop.load()) {
+          auto stream = connection->create_stream(static_cast<uint16_t>(_streams.size() + 100),
+          { 0, ScorpioUdpStream::StreamQoS::Reliability::UNRELIABLE });
+          if (!stream) {
+            break;
+          }
+          _streams.push_back(std::move(stream));
+          _created.fetch_add(1);
+        }
+      }) { }
+
+  ~StreamCreator() {
+    _stop.store(true);
+    if (_thread.joinable()) {
+      _thread.join();
+    }
+  }
+
+  size_t created() const { return _created.load(); }
+
+  // Call it once the connection is ending. True when none of the streams it gave still looks usable.
+  bool all_failed() {
+    _thread.join();
+    return wait_until([this] {
+               return std::none_of(_streams.begin(), _streams.end(),
+               [](const auto& stream) { return stream->is_alive(); });
+    }, std::chrono::seconds(1));
+  }
+};
+
 class ScorpioUdpInjection : public ::testing::Test {
 protected:
   // Threads of one test must not be counted in the next one
@@ -426,7 +471,7 @@ TEST_F(ScorpioUdpInjection, ReleasesAStreamThePeerNeverAnswered) {
 }
 
 // The connection has no thread any more that could create the stream
-TEST_F(ScorpioUdpInjection, ReleasesAStreamOfARejectedConnection) {
+TEST_F(ScorpioUdpInjection, NoStreamOnARejectedConnection) {
   auto [client_socket, server_socket] = MemorySocket::create_pair();
   const std::weak_ptr<DatagramSocket> client_socket_weak = client_socket;
   auto client = ScorpioUdp::create(client_socket);
@@ -437,17 +482,81 @@ TEST_F(ScorpioUdpInjection, ReleasesAStreamOfARejectedConnection) {
   ASSERT_TRUE(server->listen(localhost, SERVER_PORT).is_ok());
   auto connection = client->connect(localhost, SERVER_PORT);
   ASSERT_TRUE(wait_until([&] { return connection->state() == ScorpioUdpConnection::State::REJECTED; }));
-  ASSERT_TRUE(wait_until([] {
-      const auto names = scorpio_udp_thread_names();
-      return std::find(names.begin(), names.end(), "sudp_conn") == names.end();
-  }));
-  auto stream = connection->create_stream(1, { 0, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED });
-  ASSERT_TRUE(stream);
+  ASSERT_TRUE(wait_until([] { return connection_threads() == 0; }));
 
-  stream.reset();
+  EXPECT_FALSE(connection->create_stream(1, { 0, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED }));
+  EXPECT_FALSE(connection->is_stream_slot_occupied(1));
+
   connection.reset();
   client.reset();
   EXPECT_TRUE(released(client_socket_weak));
+}
+
+TEST_F(ScorpioUdpInjection, StreamCreatedBeforeTheRejectionFails) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  const auto client = ScorpioUdp::create(client_socket);
+  const auto server = ScorpioUdp::create(server_socket);
+  ASSERT_TRUE(server->start());
+  ASSERT_TRUE(client->start());
+  ASSERT_TRUE(server->listen(localhost, SERVER_PORT).is_ok());
+  const auto connection = client->connect(localhost, SERVER_PORT);
+  const auto stream = connection->create_stream(1, { 0, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED });
+  ASSERT_TRUE(stream);
+  EXPECT_TRUE(wait_until([&] { return stream->is_panic(); }));
+  EXPECT_EQ(connection->state(), ScorpioUdpConnection::State::REJECTED);
+}
+
+// Only the connection is dead here, its ScorpioUdp still runs
+TEST_F(ScorpioUdpInjection, NoStreamOnAPanickedConnection) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+
+  // The server restarts and its DISCONNECT is lost: the new one does not know the connection and says so
+  server_socket->drop_every(1);
+  link.drop_server();
+  // Not just until its destructor starts: that one still sends the DISCONNECT and closes the socket
+  ASSERT_TRUE(wait_until([&] { return server_socket.use_count() == 1; }));
+  server_socket->drop_every(0);
+  link.server = ScorpioUdp::create(server_socket);
+  ASSERT_TRUE(link.server->start());
+  ASSERT_TRUE(link.server->listen(localhost, SERVER_PORT).is_ok());
+  ASSERT_TRUE(wait_until([&] { return link.client_connection->is_panic(); }));
+  ASSERT_TRUE(wait_until([] { return connection_threads() == 0; }));
+  ASSERT_TRUE(link.client->is_running());
+
+  EXPECT_FALSE(
+    link.client_connection->create_stream(2, { 0, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED }));
+  EXPECT_FALSE(link.client_connection->is_stream_slot_occupied(2));
+}
+
+// Whatever create_stream() returned while the connection was closing must fail, a lost stream would stay NEW
+TEST_F(ScorpioUdpInjection, CloseFailsStreamsCreatedMeanwhile) {
+  const auto socket = MemorySocket::create_pair().first;
+  const auto scorpio_udp = ScorpioUdp::create(socket);
+  ASSERT_TRUE(scorpio_udp->start());
+  for (size_t round = 0; round < 20; ++round) {
+    // Nobody answers, so the streams wait in the queue that close() empties
+    const auto connection = scorpio_udp->connect(localhost, SERVER_PORT);
+    ASSERT_TRUE(connection);
+    StreamCreator creator(connection);
+    ASSERT_TRUE(wait_until([&] { return creator.created() != 0; }));
+    EXPECT_TRUE(connection->close());
+    EXPECT_TRUE(creator.all_failed()) << "round " << round;
+  }
+}
+
+// The same while the socket fails: the connection can notice it when it announces a new stream to the peer
+TEST_F(ScorpioUdpInjection, PanicFailsStreamsCreatedMeanwhile) {
+  for (size_t round = 0; round < 20; ++round) {
+    const auto [client_socket, server_socket] = MemorySocket::create_pair();
+    Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+    ASSERT_NO_FATAL_FAILURE(link.establish());
+    StreamCreator creator(link.client_connection);
+    ASSERT_TRUE(wait_until([&] { return creator.created() != 0; }));
+    client_socket->fail_receive("radio unplugged");
+    EXPECT_TRUE(creator.all_failed()) << "round " << round;
+  }
 }
 
 TEST_F(ScorpioUdpInjection, CreateStreamDoesNotBlockWithoutAPeer) {

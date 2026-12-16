@@ -123,8 +123,10 @@ panic: retry once the peer acknowledged more, `is_send_buffer_full(bytes)` check
 bigger than the whole ring or than 65537 packets gets `MESSAGE_TOO_LARGE` (no panic either), an inactive stream
 `INACTIVE`; only `SEND_FAILED` (socket or connection gone) panics the stream. `network_mock_time` shrinks
 `SCU_UDP_QOS_DEPTH_SAFETY_BUFFER` to 8 (library and test executable alike) so these limits take a handful of packets.
-A stream created on a connection that closes before activating it fails (`close()` panics the queued ones) and `create_stream` on a closed connection
-returns null; only an activated stream owns bits in the connection's stream masks.
+`create_stream()` on a dead connection (closed, rejected or panicked) returns null, and a stream created while the
+connection is ending fails. Both come from `fail_awaiting_streams()`, which every way a connection ends has to call:
+nobody reads the queue of streams to create afterwards, so a stream left in it would stay `NEW` forever. Only an
+activated stream owns bits in the connection's stream masks.
 
 The scorpio_udp protocol is described in @SCORPIO_UDP_PROTOCOL.md.
 
