@@ -128,7 +128,9 @@ if(BUILD_TESTING)
   elseif(SCU_SANITIZER STREQUAL "thread")
     set(SCU_SANITIZER_FLAGS -fsanitize=thread -fno-omit-frame-pointer)
     # history_size: remember more of what the other thread did, or reports lack its stack
-    set(SCU_SANITIZER_ENVIRONMENT "TSAN_OPTIONS=history_size=7 second_deadlock_stack=1")
+    # report_signal_unsafe: backward_ros prints the stack of a crash from its signal handler and allocates there. That
+    # gave 600 MB of reports for one death test.
+    set(SCU_SANITIZER_ENVIRONMENT "TSAN_OPTIONS=history_size=7 second_deadlock_stack=1 report_signal_unsafe=0")
   else()
     message(FATAL_ERROR "SCU_SANITIZER must be address or thread, not '${SCU_SANITIZER}'")
   endif()
@@ -254,6 +256,8 @@ if(BUILD_TESTING)
   # Real-socket integration suite runs 6 sleep-dominated cases sequentially (~60s),
   # right on the ament_add_gtest 60s default. Give it a generous budget.
   set_tests_properties(test_scorpio_udp PROPERTIES TIMEOUT 180)
+  # About 25 s with ThreadSanitizer on a laptop
+  set_tests_properties(test_scorpio_udp_injection PROPERTIES TIMEOUT 180)
 
   # Socket on a network simulated in the test process
   foreach(TEST_NAME test_udp test_scorpio_udp_mock)
@@ -299,6 +303,10 @@ if(BUILD_TESTING)
   ament_add_gtest(test_scorpio_udp_framework test/network/test_scorpio_udp_framework.cpp TIMEOUT 400)
   target_link_libraries(test_scorpio_udp_framework network_mock_time ${SANITIZED_SUPPORT_LIBRARIES})
   scu_sanitize_test(test_scorpio_udp_framework)
+  if(SCU_SANITIZER STREQUAL "thread")
+    # About 225 s on a laptop
+    set_tests_properties(test_scorpio_udp_framework PROPERTIES TIMEOUT 900)
+  endif()
 endif()
 
 ament_export_include_directories(include

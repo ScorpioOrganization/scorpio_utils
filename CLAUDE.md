@@ -31,6 +31,17 @@ Compiler flags are strict: `-std=c++17 -Wall -Wextra -Wpedantic -pedantic-errors
 
 Every test is built with AddressSanitizer and UndefinedBehaviorSanitizer (`-fsanitize=address,undefined -fno-sanitize-recover=all`, the `scu_sanitize` / `scu_sanitize_test` functions in [CMakeLists.txt](CMakeLists.txt)), and so is what it tests: `network_mock_time` and `<library>_sanitized`, a copy of every installed library built from the same sources. A sanitizer report fails the test (UBSan aborts instead of printing and going on). The installed libraries are not instrumented, since a process loading an ASan library needs the ASan runtime first. UBSan also changes what GCC can prove about value ranges, so it can raise `-Wconversion` errors a plain build does not (cast explicitly); `-Wmaybe-uninitialized` is off in sanitized GCC builds, whose false positives GCC documents. The ScorpioUdp test programs with real or mock sockets register `WaitForScorpioUdpThreads` ([test/network/scorpio_udp_threads.hpp](test/network/scorpio_udp_threads.hpp)): at exit they wait for every `sudp_*` thread to end, because ScorpioUdp winds down in the background and threads still running at `exit()` use destroyed globals; threads still there after `3 * SCU_UDP_TIMEOUT` fail the program as a leaked ScorpioUdp.
 
+ASan does not see data races. `-DSCU_SANITIZER=thread` builds the same tests with ThreadSanitizer instead (the default is `address`), which needs its own build directory. The `thread_sanitizer` job of the CI runs them, on humble only. A race report fails the test also when all its assertions pass.
+
+```bash
+colcon build --build-base build_tsan --install-base install_tsan --packages-select scorpio_utils --cmake-args -DSCU_SANITIZER=thread
+# setarch: the runtime of GCC 11 cannot start ("unexpected memory mapping") with the address randomization of new
+# kernels. In Docker it needs --security-opt seccomp=unconfined.
+setarch -R colcon test --build-base build_tsan --install-base install_tsan --packages-select scorpio_utils
+```
+
+That build leaves out some tests, the list with the reasons is in [CMakeLists.txt](CMakeLists.txt): `test_thread_pool`, `test_and_then` and `test_wait_group` because of known bugs in `ThreadPool` and `WaitGroup` that are still open (put each back when its bug is fixed), and `test_ros_variable` because FastDDS and spdlog are not instrumented. ThreadSanitizer only sees code the tests run, and it does not understand `std::atomic_thread_fence`. A test for a race has to make the threads really overlap: watch it fail without the fix. Timing differs a lot from a normal run, so tests wait for a state and not for a time.
+
 Linting (mirrors `.github/workflows/ci-core.yml`; CI gates merges to `master`):
 
 ```bash
@@ -63,6 +74,8 @@ VSCode is configured to format C++ on save with the `zachflower.uncrustify` exte
 ### The socket ScorpioUdp runs on
 
 `ScorpioUdp` sends and receives its packets through [`DatagramSocket`](include/scorpio_utils/network/datagram_socket.hpp), an abstract class. `ScorpioUdp::create(logger)` runs over a `UdpSocket` ([udp.hpp](include/scorpio_utils/network/udp.hpp)), `ScorpioUdp::create(socket, logger)` over whatever is passed in. To run it over another link (a radio), implement `DatagramSocket`: the comments in its header are the contract (threads, when `receive()` may return, which errors are fatal, how a link without IP addresses uses `Ipv4`/`Port`, the 512-byte datagrams it has to carry).
+
+The threads of a ScorpioUdp use its socket while another one closes it. `UdpSocket` therefore shares its descriptor: `close()` only wakes the others, and the last one that uses the descriptor releases it. Its number must never be freed earlier, the system gives it to the next file or socket. `set_logger()` can replace a logger while the threads use it, so loggers of ScorpioUdp are `AtomicSharedPtr`s and `SCU_LOG` reads them once per message.
 
 The tests plug in their own sockets the same way, all in [test/network/](test/network/):
 
@@ -136,6 +149,7 @@ The scorpio_udp protocol is described in @SCORPIO_UDP_PROTOCOL.md.
 
 - `Channel<T, Capacity>` ([channel.hpp](include/scorpio_utils/threading/channel.hpp)) — fixed-capacity MPMC queue, throws `ClosedChannelException` on send/receive after close. `Capacity` is a compile-time constant (the `ScriptedSocket` test class's socket channels use `1024 * 1024`); every slot is a cache line touched in the constructor, so RSS is the full capacity. `Channel<T, 0>` is the unbounded variant (deque behind a mutex, same API and semantics, sending never blocks): use it where a full channel would block a producer that must not stall, or where a big capacity would only be reserved memory (ScorpioUdp stream and connection channels, `OSLogger`).
 - `EagerSelect` ([eager_select.hpp](include/scorpio_utils/threading/eager_select.hpp)) — `select`-style multiplexer over anything exposing `SCU_EAGER_SELECT_IS_READY()` / `SCU_EAGER_SELECT_GET_VALUE()`. Channels and `ScorpioUdpStream` both implement this protocol so they can be waited on uniformly. It polls: `eager_select<Sleep, MaxSleep>` sleeps `Sleep` ns between checks and, with `MaxSleep > Sleep`, doubles the sleep while nothing is ready up to `MaxSleep` (cheap idle loops, at the cost of noticing a signal up to `MaxSleep` later).
+- `AtomicSharedPtr<T>` ([atomic_shared_ptr.hpp](include/scorpio_utils/threading/atomic_shared_ptr.hpp)): a `shared_ptr` that threads can replace while others read it, like `std::atomic<std::shared_ptr>` of C++20.
 - `set_current_thread_name` ([thread_name.hpp](include/scorpio_utils/threading/thread_name.hpp)) — names the calling thread (15 characters at most) for `top -H` and debuggers.
 - `Signal`, `WaitGroup`, `AndThen`, `Future`, `JThread`, `ThreadPool`, `ThreadStreams`, `Waitable` round out the rest.
 

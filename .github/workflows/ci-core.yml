@@ -183,3 +183,93 @@ jobs:
         working-directory: /workspace
         run: |
           colcon test-result --verbose
+
+  # The tests above run with AddressSanitizer, which does not see data races, and ThreadSanitizer cannot share a build
+  # with it
+  thread_sanitizer:
+    runs-on: ubuntu-22.04
+    container:
+      image: ros:humble-perception
+      # Lets setarch turn off address randomization, see "Run tests"
+      options: --security-opt seccomp=unconfined
+    env:
+      TZ: 'Europe/Warsaw'
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
+      CCACHE_COMPILERCHECK: content
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          path: src/scorpio_utils
+          submodules: 'recursive'
+
+      - name: Setup ROS2 workspace
+        run: |
+          mkdir -p /workspace/src
+          mv src/scorpio_utils /workspace/src/
+
+      - name: Install dependencies
+        shell: bash
+        working-directory: /workspace
+        run: |
+          source /opt/ros/humble/setup.bash
+          apt-get update
+          apt-get install -y \
+            ccache \
+            libpcl-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            tzdata
+          ln -snf /usr/share/zoneinfo/Europe/Warsaw /etc/localtime
+          echo 'Europe/Warsaw' > /etc/timezone
+          rosdep update
+          rosdep install --from-paths src --ignore-src -r -y
+
+      - name: Cache build artifacts - ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ runner.os }}-${{ runner.arch }}-ccache-tsan-${{ github.ref }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ccache-tsan-${{ github.ref }}-
+            ${{ runner.os }}-${{ runner.arch }}-ccache-tsan-refs/heads/master-
+
+      - name: Build workspace
+        shell: bash
+        working-directory: /workspace
+        run: |
+          source /opt/ros/humble/setup.bash
+          export CMAKE_CXX_COMPILER_LAUNCHER=ccache
+          export CMAKE_C_COMPILER_LAUNCHER=ccache
+
+          colcon build \
+            --symlink-install \
+            --cmake-args \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DSCU_SANITIZER=thread \
+              -Wno-dev
+
+      # The ThreadSanitizer runtime of GCC 11 ends with "unexpected memory mapping" when the kernel randomizes
+      # addresses as much as new ones do
+      - name: Run tests
+        shell: bash
+        working-directory: /workspace
+        run: |
+          source /opt/ros/humble/setup.bash
+          source install/setup.bash
+          setarch "$(uname -m)" -R colcon test --return-code-on-test-failure
+
+      - name: Show ThreadSanitizer reports
+        if: failure()
+        shell: bash
+        working-directory: /workspace
+        run: |
+          grep -h -A 60 'WARNING: ThreadSanitizer' log/latest_test/scorpio_utils/stdout.log | head -n 2000 || true
+
+      - name: Show test results
+        if: always()
+        working-directory: /workspace
+        run: |
+          colcon test-result --verbose
