@@ -15,16 +15,26 @@ concurrency:
 
 jobs:
   build_and_test:
+    name: ${{ matrix.SANITIZER == 'thread' && 'thread_sanitizer' || format('build_and_test ({0})', matrix.ROS_DISTRO) }}
     strategy:
+      # All in one matrix: when one of them fails, the others are canceled
       matrix:
         ROS_DISTRO: [humble, jazzy]
+        SANITIZER: [address]
+        include:
+          # AddressSanitizer does not see data races, and ThreadSanitizer cannot share a build with it
+          - ROS_DISTRO: humble
+            SANITIZER: thread
     runs-on: ${{ matrix.ROS_DISTRO == 'humble' && 'ubuntu-22.04' || 'ubuntu-24.04' }}
-    container: ros:${{ matrix.ROS_DISTRO }}-perception
+    container:
+      image: ros:${{ matrix.ROS_DISTRO }}-perception
+      # Lets setarch turn off address randomization, see "Run tests"
+      options: ${{ matrix.SANITIZER == 'thread' && '--security-opt seccomp=unconfined' || '' }}
     env:
       ROS_DISTRO: ${{ matrix.ROS_DISTRO }}
       TZ: 'Europe/Warsaw'
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      # Two matrix legs share the 10 GB per-repo cache quota with the Coverage workflow.
+      # Three matrix legs share the 10 GB per-repo cache quota with the Coverage workflow.
       CCACHE_MAXSIZE: 1G
       # Default is `mtime`, so every refresh of the `ros:*-perception` tag changes gcc's mtime
       # and throws away the whole cache for no reason.
@@ -32,6 +42,7 @@ jobs:
 
     steps:
       - name: Install ament linting tools
+        if: matrix.SANITIZER == 'address'
         run: |
           apt-get update
           apt-get install -y \
@@ -65,6 +76,7 @@ jobs:
 
       # Run ros2 linters
       - name: Run ament_cpplint
+        if: matrix.SANITIZER == 'address'
         shell: bash
         working-directory: /workspace
         run: |
@@ -74,7 +86,7 @@ jobs:
           find . -name "*.cpp" -o -name "*.hpp" -o -name "*.h" -o -name "*.cc" -o -name "*.cxx" -o -name "*.hh" -o -name "*.hxx" | grep -v external_packages | grep -v 'include/magic_enum/' | xargs -r ament_cpplint
 
       - name: Run ament_uncrustify
-        if: matrix.ROS_DISTRO == 'humble'
+        if: matrix.ROS_DISTRO == 'humble' && matrix.SANITIZER == 'address'
         shell: bash
         working-directory: /workspace
         run: |
@@ -83,7 +95,7 @@ jobs:
           find . -name "*.cpp" -o -name "*.hpp" -o -name "*.h" -o -name "*.cc" -o -name "*.cxx" -o -name "*.hh" -o -name "*.hxx" | grep -v external_packages | grep -v 'include/magic_enum/' | xargs -r ament_uncrustify -c /workspace/src/scorpio_utils/uncrustify.cfg
 
       - name: Run ament_black
-        if: matrix.ROS_DISTRO == 'humble'
+        if: matrix.ROS_DISTRO == 'humble' && matrix.SANITIZER == 'address'
         shell: bash
         working-directory: /workspace
         run: |
@@ -92,7 +104,7 @@ jobs:
           find . -name "*.py" -not -path "*/launch/*" -not -path "*launch_ROS2*" -not -path "*external_packages*" | grep -v 'include/magic_enum/' | xargs -r ament_black
 
       - name: Run ament_lint_cmake
-        if: matrix.ROS_DISTRO == 'humble'
+        if: matrix.ROS_DISTRO == 'humble' && matrix.SANITIZER == 'address'
         shell: bash
         working-directory: /workspace
         run: |
@@ -101,7 +113,7 @@ jobs:
           find . -name "CMakeLists.txt" | grep -v external_packages | grep -v 'include/magic_enum/' | xargs -r ament_lint_cmake
 
       - name: Run ament_xmllint
-        if: matrix.ROS_DISTRO == 'humble'
+        if: matrix.ROS_DISTRO == 'humble' && matrix.SANITIZER == 'address'
         shell: bash
         working-directory: /workspace
         run: |
@@ -134,12 +146,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ${{ runner.os }}-${{ runner.arch }}-ccache-${{ matrix.ROS_DISTRO }}-${{ github.ref }}-${{ steps.calculate_hash.outputs.C_FILES_HASH }}-${{ github.sha }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ccache-${{ matrix.SANITIZER == 'thread' && 'tsan-' || '' }}${{ matrix.ROS_DISTRO }}-${{ github.ref }}-${{ steps.calculate_hash.outputs.C_FILES_HASH }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ccache-${{ matrix.ROS_DISTRO }}-${{ github.ref }}-${{ steps.calculate_hash.outputs.C_FILES_HASH }}-
-            ${{ runner.os }}-${{ runner.arch }}-ccache-${{ matrix.ROS_DISTRO }}-${{ github.ref }}-
-            ${{ runner.os }}-${{ runner.arch }}-ccache-${{ matrix.ROS_DISTRO }}-refs/heads/master-
-            ${{ runner.os }}-${{ runner.arch }}-ccache-${{ matrix.ROS_DISTRO }}-
+            ${{ runner.os }}-${{ runner.arch }}-ccache-${{ matrix.SANITIZER == 'thread' && 'tsan-' || '' }}${{ matrix.ROS_DISTRO }}-${{ github.ref }}-${{ steps.calculate_hash.outputs.C_FILES_HASH }}-
+            ${{ runner.os }}-${{ runner.arch }}-ccache-${{ matrix.SANITIZER == 'thread' && 'tsan-' || '' }}${{ matrix.ROS_DISTRO }}-${{ github.ref }}-
+            ${{ runner.os }}-${{ runner.arch }}-ccache-${{ matrix.SANITIZER == 'thread' && 'tsan-' || '' }}${{ matrix.ROS_DISTRO }}-refs/heads/master-
+            ${{ runner.os }}-${{ runner.arch }}-ccache-${{ matrix.SANITIZER == 'thread' && 'tsan-' || '' }}${{ matrix.ROS_DISTRO }}-
 
       - name: Update rosdep
         shell: bash
@@ -168,87 +180,7 @@ jobs:
             --cmake-args \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_VERBOSE_MAKEFILE=OFF \
-              -Wno-dev
-
-      - name: Run tests
-        shell: bash
-        working-directory: /workspace
-        run: |
-          source /opt/ros/${{ matrix.ROS_DISTRO }}/setup.bash
-          source install/setup.bash
-          colcon test --return-code-on-test-failure
-
-      - name: Show test results
-        if: always()
-        working-directory: /workspace
-        run: |
-          colcon test-result --verbose
-
-  # The tests above run with AddressSanitizer, which does not see data races, and ThreadSanitizer cannot share a build
-  # with it
-  thread_sanitizer:
-    runs-on: ubuntu-22.04
-    container:
-      image: ros:humble-perception
-      # Lets setarch turn off address randomization, see "Run tests"
-      options: --security-opt seccomp=unconfined
-    env:
-      TZ: 'Europe/Warsaw'
-      CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 500M
-      CCACHE_COMPILERCHECK: content
-
-    steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
-        with:
-          path: src/scorpio_utils
-          submodules: 'recursive'
-
-      - name: Setup ROS2 workspace
-        run: |
-          mkdir -p /workspace/src
-          mv src/scorpio_utils /workspace/src/
-
-      - name: Install dependencies
-        shell: bash
-        working-directory: /workspace
-        run: |
-          source /opt/ros/humble/setup.bash
-          apt-get update
-          apt-get install -y \
-            ccache \
-            libpcl-dev \
-            libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev \
-            tzdata
-          ln -snf /usr/share/zoneinfo/Europe/Warsaw /etc/localtime
-          echo 'Europe/Warsaw' > /etc/timezone
-          rosdep update
-          rosdep install --from-paths src --ignore-src -r -y
-
-      - name: Cache build artifacts - ccache
-        uses: actions/cache@v4
-        with:
-          path: ${{ github.workspace }}/.ccache
-          key: ${{ runner.os }}-${{ runner.arch }}-ccache-tsan-${{ github.ref }}-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ccache-tsan-${{ github.ref }}-
-            ${{ runner.os }}-${{ runner.arch }}-ccache-tsan-refs/heads/master-
-
-      - name: Build workspace
-        shell: bash
-        working-directory: /workspace
-        run: |
-          source /opt/ros/humble/setup.bash
-          export CMAKE_CXX_COMPILER_LAUNCHER=ccache
-          export CMAKE_C_COMPILER_LAUNCHER=ccache
-
-          colcon build \
-            --symlink-install \
-            --cmake-args \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DSCU_SANITIZER=thread \
+              -DSCU_SANITIZER=${{ matrix.SANITIZER }} \
               -Wno-dev
 
       # The ThreadSanitizer runtime of GCC 11 ends with "unexpected memory mapping" when the kernel randomizes
@@ -257,12 +189,12 @@ jobs:
         shell: bash
         working-directory: /workspace
         run: |
-          source /opt/ros/humble/setup.bash
+          source /opt/ros/${{ matrix.ROS_DISTRO }}/setup.bash
           source install/setup.bash
-          setarch "$(uname -m)" -R colcon test --return-code-on-test-failure
+          ${{ matrix.SANITIZER == 'thread' && 'setarch x86_64 -R' || '' }} colcon test --return-code-on-test-failure
 
       - name: Show ThreadSanitizer reports
-        if: failure()
+        if: failure() && matrix.SANITIZER == 'thread'
         shell: bash
         working-directory: /workspace
         run: |
