@@ -1,5 +1,7 @@
 #include "scorpio_utils/network/scorpio_udp.hpp"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -33,6 +35,7 @@ using scorpio_utils::network::MessageHeader;
 using scorpio_utils::network::Port;
 using scorpio_utils::network::ScorpioUdp;
 using scorpio_utils::network::ScorpioUdpConnection;
+using scorpio_utils::network::ScorpioUdpSettings;
 using scorpio_utils::network::ScorpioUdpStream;
 using scorpio_utils::network::SendQueueResult;
 using scorpio_utils::network::SeqNumber;
@@ -334,6 +337,31 @@ bool ScorpioUdp::stop() {
   _control_sender_channel.close();
   _socket->close();
   return true;
+}
+
+Expected<Success, std::string> ScorpioUdp::set_settings(const ScorpioUdpSettings& settings) {
+  if (_started.load(std::memory_order_relaxed)) {
+    return Unexpected("The settings cannot change after start()"s);
+  }
+  const std::pair<const char*, int64_t> times[]{
+    { "heartbeat_period", settings.heartbeat_period },
+    { "resend_interval", settings.resend_interval },
+    { "timeout", settings.timeout },
+    { "create_retry_period", settings.create_retry_period },
+  };
+  for (const auto& [name, value] : times) {
+    if (value <= 0) {
+      return Unexpected(fmt::format("{} has to be positive, got {} ns", name, value));
+    }
+  }
+  if (settings.heartbeat_period > settings.timeout / 4) {
+    return Unexpected(fmt::format(
+      "heartbeat_period ({} ns) is more than a quarter of timeout ({} ns), so a few lost heartbeats would end a "
+      "connection",
+      settings.heartbeat_period, settings.timeout));
+  }
+  _settings = settings;
+  return Success::instance();
 }
 
 bool ScorpioUdp::start() {
@@ -693,7 +721,7 @@ void ScorpioUdp::handle_disconnect_packet(const MessageHeader& header, const Udp
         // The peer answered one of our packets (typically a heartbeat) with "I have
         // no such connection": it restarted or dropped its state. Fail the local
         // connection right away so the layer above can rebuild it, instead of
-        // sending into the void until the 5 s timeout fires. The connection id
+        // sending into the void until the timeout fires. The connection id
         // check makes stale replies to a previous incarnation harmless.
         if (auto connection_opt = get_connection(udp_data.ip, udp_data.port);
           connection_opt != nullptr && connection_opt->connection_id() == connection_id &&
@@ -775,12 +803,12 @@ void ScorpioUdp::reply_unknown_connection_heartbeat(const MessageHeader& header,
   const auto address = std::make_pair(udp_data.ip, udp_data.port);
   const auto reply_time_iter = _unknown_connection_reply_times.find(address);
   if (reply_time_iter != _unknown_connection_reply_times.end() &&
-    now - reply_time_iter->second < SCU_UDP_HEARTBEAT_PERIOD) {
+    now - reply_time_iter->second < _settings.heartbeat_period) {
     return;
   }
   if (_unknown_connection_reply_times.size() > 1024) {
     for (auto it = _unknown_connection_reply_times.begin(); it != _unknown_connection_reply_times.end(); ) {
-      if (now - it->second >= 10 * SCU_UDP_HEARTBEAT_PERIOD) {
+      if (now - it->second >= 10 * _settings.heartbeat_period) {
         it = _unknown_connection_reply_times.erase(it);
       } else {
         ++it;
@@ -986,6 +1014,10 @@ std::shared_ptr<ScorpioUdpConnection> ScorpioUdp::connect(
 }
 
 // ========================= ScorpioUdpConnection implementation =======================
+
+const ScorpioUdpSettings& ScorpioUdpConnection::settings() const noexcept {
+  return _parent_raw->_settings;
+}
 
 ScorpioUdpConnection::ScorpioUdpConnection(
   Ipv4 remote_ip, Port remote_port, ConnectionId connection_id, bool is_dialer,
@@ -1587,8 +1619,9 @@ void ScorpioUdpConnection::process_packets(
 void ScorpioUdpConnection::send_heartbeat() {
   const auto time_since_last_packet = _time_provider->get_time() -
     _last_received_packet_time.load(std::memory_order_relaxed);
-  if (SCU_UNLIKELY(time_since_last_packet > SCU_UDP_TIMEOUT)) {
-    panic("No packets received for 5 seconds");
+  const auto connection_timeout = settings().timeout;
+  if (SCU_UNLIKELY(time_since_last_packet > connection_timeout)) {
+    panic(fmt::format("No packets received for {:g} seconds", SCU_AS(double, connection_timeout) / 1e9));
   }
   for (size_t l2 = 0; l2 < _streams_mask_level_2.size(); ++l2) {
     if (!_streams_mask_level_2[l2]) {
@@ -1718,7 +1751,9 @@ void ScorpioUdpConnection::processing_thread() {
     if (SCU_UNLIKELY((self = self_weak.lock()) == nullptr || _stop.load(std::memory_order_relaxed))) {
       return;
     }
-    std::this_thread::sleep_for(std::chrono::nanoseconds(SCU_UDP_HEARTBEAT_PERIOD));
+    // A copy: once 'self' is released below, this object can be gone
+    const auto heartbeat_period = settings().heartbeat_period;
+    std::this_thread::sleep_for(std::chrono::nanoseconds(heartbeat_period));
     {
       std::vector<uint8_t> connect_data;
       connect_data.resize(sizeof(Code::ConnectSubCommands) + sizeof(ConnectionId));
@@ -1731,7 +1766,7 @@ void ScorpioUdpConnection::processing_thread() {
         _state.load(std::memory_order_relaxed) == State::CONNECTING) {
         send_or_panic(Code::CONNECT, connect_data);
         self.reset();
-        std::this_thread::sleep_for(std::chrono::nanoseconds(SCU_UDP_HEARTBEAT_PERIOD));
+        std::this_thread::sleep_for(std::chrono::nanoseconds(heartbeat_period));
       }
     }
     if (SCU_UNLIKELY((self = self_weak.lock()) == nullptr || _stop.load(std::memory_order_relaxed))) {
@@ -1745,7 +1780,7 @@ void ScorpioUdpConnection::processing_thread() {
         _remote_ip.str(), _remote_port, magic_enum::enum_name(_state.load(std::memory_order_relaxed)));
       return;
     }
-    threading::EagerSelectTimeout timeout(SCU_UDP_HEARTBEAT_PERIOD, _time_provider);
+    threading::EagerSelectTimeout timeout(heartbeat_period, _time_provider);
     self.reset();
     timeout.start();
     while (SCU_LIKELY((self = self_weak.lock()) && !_stop.load(std::memory_order_relaxed))) {
@@ -2234,9 +2269,10 @@ bool ScorpioUdpStream::send_close_packet() {
 void ScorpioUdpStream::update() {
   switch (state()) {
     case State::CREATING: {
-        if (_parent_raw->_time_provider->get_time() - _creation_time > SCU_UDP_CREATE_RETRY_PERIOD) {
+        if (_parent_raw->_time_provider->get_time() - _creation_time >
+          _parent_raw->settings().create_retry_period) {
           SCU_LOG_ERROR(_logger, "Stream creation failed after {} ms",
-                        SCU_UDP_CREATE_RETRY_PERIOD / 1'000'000);
+                        _parent_raw->settings().create_retry_period / 1'000'000);
           _state.store(State::ERROR, std::memory_order_relaxed);
           break;
         }
@@ -2245,7 +2281,7 @@ void ScorpioUdpStream::update() {
     case State::CREATED: {
         if (_stream_qos.is_reliable()) {
           if (sat_sub(_parent_raw->_time_provider->get_time(), _last_heartbeat_time.load(std::memory_order_relaxed)) >
-            SCU_UDP_TIMEOUT) {
+            _parent_raw->settings().timeout) {
             SCU_LOG_ERROR(_logger, "Stream {} heartbeat timeout", _stream_number);
             _state.store(State::ERROR, std::memory_order_relaxed);
           }
@@ -2255,7 +2291,7 @@ void ScorpioUdpStream::update() {
       } break;
     case State::CLOSING: {
         if (sat_sub(_parent_raw->_time_provider->get_time(), _closing_since.load(std::memory_order_relaxed)) >
-          SCU_UDP_TIMEOUT) {
+          _parent_raw->settings().timeout) {
           // The peer never answered the close. Fail the stream instead of retrying
           // forever - a live stream object pins its stream number, which would make
           // that number unusable for any future stream.
@@ -2600,7 +2636,7 @@ void ScorpioUdpStream::handle_heartbeat_data(const std::vector<uint8_t>& data, s
         _out_of_history_drop_count.fetch_add(1, std::memory_order_relaxed);
         return ResendResult::OUT_OF_HISTORY;
       }
-      if (now - packet->last_send_time < SCU_UDP_RESEND_INTERVAL) {
+      if (now - packet->last_send_time < _parent_raw->settings().resend_interval) {
         // Recently (re)sent - most likely still in flight. Resending on every
         // heartbeat would turn one loss into a retransmission storm.
         return ResendResult::SKIPPED;
@@ -2707,18 +2743,19 @@ void ScorpioUdpStream::handle_heartbeat_data(const std::vector<uint8_t>& data, s
   // Self-heal: an unrecoverable resend request (packet gone from history) can loop
   // forever on a reliable-ordered stream. Distinct new holes are expected and fine; only
   // panic if the SAME seq is still being requested and still out of history after
-  // SCU_UDP_TIMEOUT.
+  // the timeout.
+  const auto stuck_timeout = _parent_raw->settings().timeout;
   for (auto it = _stuck_resend_since.begin(); it != _stuck_resend_since.end(); ) {
     if (it->first < ack_cursor) {
       // Peer's ack cursor passed this seq - it was delivered, no longer stuck.
       it = _stuck_resend_since.erase(it);
       continue;
     }
-    if (now - it->second >= SCU_UDP_TIMEOUT) {
+    if (now - it->second >= stuck_timeout) {
       SCU_LOG_WARNING(_logger,
                       "Peer has been requesting resend of sequence number {} on stream {} that is out of "
-                      "resend history for over {}s - panicking stream to force recovery",
-        it->first, _stream_number, SCU_UDP_TIMEOUT / 1'000'000'000);
+                      "resend history for over {:g}s - panicking stream to force recovery",
+        it->first, _stream_number, SCU_AS(double, stuck_timeout) / 1e9);
       panic("Peer stuck requesting a packet that is no longer in resend history");
       return;
     }

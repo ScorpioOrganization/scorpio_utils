@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -49,6 +50,16 @@ class MemorySocket final : public scorpio_utils::network::DatagramSocket {
   size_t _sent = 0;  // Only used by the sending thread
 
 public:
+  struct SentPacket {
+    std::chrono::steady_clock::time_point time;
+    std::vector<uint8_t> data;
+  };
+
+private:
+  mutable std::mutex _history_mutex;
+  std::vector<SentPacket> _history;
+
+public:
   MemorySocket(std::shared_ptr<Inbox> inbox, std::shared_ptr<Inbox> peer_inbox, Port port)
   : _inbox(std::move(inbox)), _peer_inbox(std::move(peer_inbox)), _ip(scorpio_utils::network::localhost.ip()),
     _port(port) { }
@@ -63,6 +74,12 @@ public:
   // Loses every n-th packet sent from now on, 0 loses none
   void drop_every(size_t n) { _drop_every.store(n); }
   size_t dropped() const { return _dropped.load(); }
+
+  // Every packet sent so far, the lost ones too
+  std::vector<SentPacket> history() const {
+    std::lock_guard lock(_history_mutex);
+    return _history;
+  }
 
   // Makes open() fail with this error, std::nullopt makes it work again
   void fail_open(std::optional<std::string> error) {
@@ -134,6 +151,10 @@ public:
       if (!_inbox->open) {
         return scorpio_utils::Unexpected(std::string("Socket is closed"));
       }
+    }
+    {
+      std::lock_guard lock(_history_mutex);
+      _history.push_back({ std::chrono::steady_clock::now(), std::vector<uint8_t>(data, data + size) });
     }
     const auto drop_every = _drop_every.load();
     if (drop_every != 0 && ++_sent % drop_every == 0) {
