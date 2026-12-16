@@ -888,6 +888,29 @@ TEST_F(ScorpioUdpInjection, CreateRetryPeriodIsConfigurable) {
   EXPECT_TRUE(link.client_connection->is_alive());
 }
 
+// Sizes that fill every packet to the last byte: 505 bytes fit the last packet and 503 each one before it
+TEST_F(ScorpioUdpInjection, UnreliableMessagesThatFillTheirPacketsArrive) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+  const auto stream =
+    link.client_connection->create_stream(2, { 0, ScorpioUdpStream::StreamQoS::Reliability::UNRELIABLE });
+  std::shared_ptr<ScorpioUdpStream> server_stream;
+  ASSERT_TRUE(wait_until([&] {
+      if (auto accepted = link.server_connection->get_accepted_stream()) {
+        server_stream = std::move(*accepted);
+      }
+      return server_stream && stream->is_active();
+  }));
+  for (const size_t size : { size_t{ 505 }, size_t{ 505 + 503 }, size_t{ 505 + 2 * 503 } }) {
+    for (const size_t other : { size - 1, size, size + 1 }) {
+      const std::vector<uint8_t> message(other, 42);
+      ASSERT_TRUE(stream->send(message).is_ok());
+      EXPECT_EQ(receive(server_stream).value_or(std::vector<uint8_t>{ }).size(), other);
+    }
+  }
+}
+
 TEST_F(ScorpioUdpInjection, PanickedCannotBeUsedAgain) {
   const auto socket = MemorySocket::create_pair().first;
   const auto scorpio_udp = ScorpioUdp::create(socket);
