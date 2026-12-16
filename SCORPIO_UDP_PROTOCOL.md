@@ -304,6 +304,7 @@ How the id is used:
 stateDiagram-v2
     [*] --> NEW
     NEW --> CREATING : create_stream() / CREATE sent
+    NEW --> ERROR : the connection ended first
     CREATING --> CREATED : ACCEPT received / connected()
     CREATING --> REJECTED : REJECT received
     CREATED --> CLOSING : close() / CLOSE sent

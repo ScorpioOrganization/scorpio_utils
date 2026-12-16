@@ -503,6 +503,8 @@ private:
   // the application, one it dropped meanwhile is not created at all. Unbounded: without an answer from the peer
   // nothing empties the queue, and create_stream() must not block on it.
   threading::Channel<std::weak_ptr<ScorpioUdpStream>, 0> _awaiting_streams;
+  // Held to add to _awaiting_streams and to empty and close it (fail_awaiting_streams()), not to take from it
+  std::mutex _awaiting_streams_mutex;
   constexpr static size_t max_streams_count = std::numeric_limits<StreamNumber>::max() + 1;
   // The fact that there is a second level of stream mask makes stream removal impossible
   // to do without mutual exclusivity
@@ -534,6 +536,9 @@ private:
   void send_heartbeat();
   void processing_thread();
   void panic_streams();
+  // Fails the streams that wait for their creation and makes create_stream() return null from now on. Every way a
+  // connection ends has to call it: nobody reads the queue afterwards, so a stream in it would stay NEW forever.
+  void fail_awaiting_streams(const std::string& reason);
 
   ScorpioUdpConnection(
     Ipv4 remote_ip, Port remote_port, ConnectionId connection_id, bool is_dialer,
@@ -582,6 +587,8 @@ public:
     return close(true);
   }
 
+  /// Returns null when the stream number is taken or the connection is dead (closed, rejected or panicked). A
+  /// connection that is just ending can still give a stream, which then fails (ERROR) instead of getting created.
   [[nodiscard]] std::shared_ptr<ScorpioUdpStream> create_stream(
     StreamNumber stream_id,
     ScorpioUdpStream::StreamQoS qos);

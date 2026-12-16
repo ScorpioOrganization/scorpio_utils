@@ -1563,9 +1563,11 @@ void ScorpioUdpConnection::pull_awaiting_streams(std::shared_ptr<scorpio_utils::
       stream->_stream_number);
     stream->panic("Stream with the same stream number already exists");
   } else {
-    stream->send_create_packet();
+    // Sending panics the connection when the socket is gone. panic_streams() has to find the stream then, and it is
+    // not in _awaiting_streams any more.
     stream->_state.store(ScorpioUdpStream::State::CREATING, std::memory_order_relaxed);
     stream->activate_stream();
+    stream->send_create_packet();
   }
 }
 
@@ -1792,8 +1794,13 @@ void ScorpioUdpConnection::panic_streams() {
       }
     }
   }
-  // Streams still queued for creation were never activated and would otherwise
-  // stay NEW forever with nothing driving them.
+  fail_awaiting_streams(reason);
+}
+
+void ScorpioUdpConnection::fail_awaiting_streams(const std::string& reason) {
+  // A closed channel cannot be read any more, so it has to be emptied first. The lock keeps create_stream() from
+  // adding a stream in between.
+  std::lock_guard lock(_awaiting_streams_mutex);
   try {
     while (auto stream_opt = _awaiting_streams.receive()) {
       if (auto stream = stream_opt->lock()) {
@@ -1801,7 +1808,9 @@ void ScorpioUdpConnection::panic_streams() {
       }
     }
   } catch (const threading::ClosedChannelException&) {
+    // Done before, e.g. by a panic before close() or by a close() before the one of the destructor
   }
+  _awaiting_streams.close();
 }
 
 SCU_COLD void ScorpioUdpConnection::panic_soft(std::string&& message) {
@@ -1906,19 +1915,8 @@ bool ScorpioUdpConnection::close(bool send_disconnect) {
   // Stop the processing thread before touching _streams: the weak_ptr objects in
   // it may only be accessed by that thread or after it has been joined.
   _stop.store(true, std::memory_order_relaxed);
-  // Streams still waiting to be activated fail like the active ones closed below, otherwise they would stay NEW
-  // forever
-  try {
-    while (auto stream_opt = _awaiting_streams.receive<false>()) {
-      if (auto stream = stream_opt->lock()) {
-        stream->panic("Connection closed before the stream was created");
-      }
-    }
-  } catch (const threading::ClosedChannelException&) {
-    // Closed (and drained) by an earlier close(), e.g. before the destructor's
-  }
+  fail_awaiting_streams("Connection closed before the stream was created");
   _new_streams.close();
-  _awaiting_streams.close();
   _incoming_packets.close();
   if (_processing_thread.get_id() == std::this_thread::get_id()) {
     _processing_thread.detach();
@@ -1978,9 +1976,10 @@ std::shared_ptr<ScorpioUdpStream> ScorpioUdpConnection::create_stream(
     _streams_epoch[stream_id].fetch_add(1, std::memory_order_relaxed), qos, false,
     shared_from_this()));
   try {
+    std::lock_guard lock(_awaiting_streams_mutex);
     _awaiting_streams.send<true>(stream);
   } catch (const threading::ClosedChannelException&) {
-    // The connection closed meanwhile: no stream (it releases its slot when destroyed here)
+    // The connection is dead: no stream (it releases its slot when destroyed here)
     return std::shared_ptr<ScorpioUdpStream>();
   }
   return stream;
