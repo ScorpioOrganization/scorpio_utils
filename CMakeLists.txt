@@ -200,6 +200,7 @@ if(BUILD_TESTING)
     ros/test_ros_variable.cpp
     testing/test_lifetime_helper.cpp
     threading/test_and_then.cpp
+    threading/test_atomic_shared_ptr.cpp
     threading/test_channel.cpp
     threading/test_eager_select.cpp
     threading/test_jthread.cpp

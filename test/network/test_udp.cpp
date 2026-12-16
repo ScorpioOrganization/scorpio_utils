@@ -4,6 +4,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <iterator>
 #include <memory>
 #include <thread>
 #include <type_traits>
@@ -241,4 +243,61 @@ TYPED_TEST(DatagramSocketTest, HighLoad) {
   }
   EXPECT_TRUE(wait_until_received(NUM_PACKETS)) <<
     "Packets were lost: sent " << NUM_PACKETS << ", received " << received.load(std::memory_order_relaxed);
+}
+
+using scorpio_utils::network::UdpSocket;
+
+static size_t open_descriptor_count() {
+  const std::filesystem::directory_iterator descriptors("/proc/self/fd");
+  return static_cast<size_t>(std::distance(begin(descriptors), end(descriptors)));
+}
+
+// ScorpioUdp closes its socket while its threads use it. The number of the descriptor must stay taken until they are
+// done: the system gives a free number to the next file or socket, and a late call would hit that one. Only
+// ThreadSanitizer sees the number being freed too early.
+TEST(UdpSocket, CloseWhileAnotherThreadReceives) {
+  const auto descriptors = open_descriptor_count();
+  for (size_t i = 0; i < 200; ++i) {
+    UdpSocket socket(scorpio_utils::network::localhost, 14356);
+    // Also: the port is free again once the thread that received on the last socket has returned
+    ASSERT_TRUE(socket.is_bound()) << "Round " << i;
+    std::atomic<bool> received(false);
+    std::thread receiver([&]() {
+        std::array<uint8_t, 16> buffer{ };
+        while (socket.receive(buffer.data(), buffer.size()).is_ok()) {
+          received.store(true, std::memory_order_relaxed);
+        }
+      });
+    const std::array<uint8_t, 16> message{ };
+    ASSERT_TRUE(socket.send(message.data(), message.size(), scorpio_utils::network::localhost, 14356).is_ok());
+    while (!received.load(std::memory_order_relaxed)) {
+      std::this_thread::yield();
+    }
+    EXPECT_TRUE(socket.close());
+    EXPECT_FALSE(socket.is_open());
+    EXPECT_FALSE(socket.is_bound());
+    receiver.join();
+  }
+  EXPECT_EQ(open_descriptor_count(), descriptors);
+}
+
+TEST(UdpSocket, CloseWhileAnotherThreadSends) {
+  const auto descriptors = open_descriptor_count();
+  for (size_t i = 0; i < 200; ++i) {
+    UdpSocket socket(true);
+    ASSERT_TRUE(socket.is_open()) << "Round " << i;
+    std::atomic<size_t> sent(0);
+    std::thread sender([&]() {
+        const std::array<uint8_t, 16> message{ };
+        while (socket.send(message.data(), message.size(), scorpio_utils::network::localhost, 14357).is_ok()) {
+          sent.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+    while (sent.load(std::memory_order_relaxed) < 3) {
+      std::this_thread::yield();
+    }
+    EXPECT_TRUE(socket.close());
+    sender.join();
+  }
+  EXPECT_EQ(open_descriptor_count(), descriptors);
 }
