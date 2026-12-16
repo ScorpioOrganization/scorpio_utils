@@ -7,6 +7,7 @@
 #include <utility>
 #include "magic_enum/magic_enum.hpp"
 #include "scorpio_utils/decorators.hpp"
+#include "scorpio_utils/threading/atomic_shared_ptr.hpp"
 
 namespace scorpio_utils::logger {
 class Logger {
@@ -47,6 +48,18 @@ template<typename ... Args>
 SCU_ALWAYS_INLINE std::string logger_formatter_helper(std::string&& message, Args&&... args) {
   return ::fmt::format(message, (LoggerFormatter<Args>::format(std::forward<Args>(args)))...);
 }
+/**
+ * The logger one message goes to. Another thread can replace the logger in an AtomicSharedPtr at any time, so that one
+ * is read once and kept until the message is logged. Other pointers are passed on as they are.
+ */
+template<typename LoggerPtr>
+SCU_ALWAYS_INLINE decltype(auto) logger_of_message(LoggerPtr&& logger) {
+  if constexpr (std::is_same_v<std::decay_t<LoggerPtr>, threading::AtomicSharedPtr<Logger>>) {
+    return logger.load();
+  } else {
+    return LoggerPtr(std::forward<LoggerPtr>(logger));
+  }
+}
 }  // namespace scorpio_utils::logger
 
 #ifndef SCU_LOG_LEVEL
@@ -55,8 +68,9 @@ SCU_ALWAYS_INLINE std::string logger_formatter_helper(std::string&& message, Arg
 
 #define SCU_LOG(loggerPtr, level, ...) \
   do { \
-    if (loggerPtr) { \
-      loggerPtr->log(level, ::scorpio_utils::logger::logger_formatter_helper(__VA_ARGS__)); \
+    const auto& scu_logger_of_message = ::scorpio_utils::logger::logger_of_message(loggerPtr); \
+    if (scu_logger_of_message) { \
+      scu_logger_of_message->log(level, ::scorpio_utils::logger::logger_formatter_helper(__VA_ARGS__)); \
     } \
   } while (0)
 

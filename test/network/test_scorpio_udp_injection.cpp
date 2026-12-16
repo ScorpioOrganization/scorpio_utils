@@ -14,6 +14,7 @@
 
 #include "memory_socket.hpp"
 #include "scorpio_udp_threads.hpp"
+#include "scorpio_utils/logger/logger.hpp"
 #include "scorpio_utils/network/datagram_socket.hpp"
 #include "scorpio_utils/network/scorpio_udp.hpp"
 #include "scorpio_utils/threading/channel.hpp"
@@ -720,6 +721,46 @@ TEST_F(ScorpioUdpInjection, ReleaseWithAFullQueueOnAStuckLink) {
   link.client_connection.reset();
   link.client.reset();
   EXPECT_TRUE(released(client_socket_weak));
+}
+
+class CountingLogger : public scorpio_utils::logger::Logger {
+  // Shared: a thread can still use a logger that was replaced already
+  std::shared_ptr<std::atomic<size_t>> _messages;
+
+public:
+  explicit CountingLogger(std::shared_ptr<std::atomic<size_t>> messages)
+  : _messages(std::move(messages)) { }
+  void log(Level, std::string&&) override {
+    _messages->fetch_add(1, std::memory_order_relaxed);
+  }
+};
+
+// The threads log all the time, so a logger can be replaced (or removed) while one of them is using it
+TEST_F(ScorpioUdpInjection, LoggersAreReplacedWhileInUse) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+
+  const auto messages = std::make_shared<std::atomic<size_t>>(0);
+  const auto set_loggers = [&](const auto& make) {
+      link.server->set_logger(make());
+      link.server_connection->set_logger(make());
+      link.server_stream->set_logger(make());
+      link.client->set_logger(make());
+      link.client_connection->set_logger(make());
+      link.client_stream->set_logger(make());
+    };
+  const std::vector<uint8_t> data(100, 7);
+  for (size_t i = 0; i < 300; ++i) {
+    ASSERT_TRUE(link.client_stream->send(data).is_ok()) << "Message " << i;
+    set_loggers([&]() { return std::make_shared<CountingLogger>(messages); });
+    ASSERT_EQ(receive(link.server_stream), data) << "Message " << i;
+    if (i % 2 == 0) {
+      set_loggers([]() { return nullptr; });
+      EXPECT_EQ(link.server_connection->get_logger(), nullptr);
+    }
+  }
+  EXPECT_GT(messages->load(std::memory_order_relaxed), 0u);
 }
 
 TEST_F(ScorpioUdpInjection, PanickedCannotBeUsedAgain) {

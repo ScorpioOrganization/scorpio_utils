@@ -23,6 +23,7 @@
 #include "scorpio_utils/network/datagram_socket.hpp"
 #include "scorpio_utils/network/orderer.hpp"
 #include "scorpio_utils/network/udp.hpp"
+#include "scorpio_utils/threading/atomic_shared_ptr.hpp"
 #include "scorpio_utils/threading/channel.hpp"
 #include "scorpio_utils/threading/eager_select.hpp"
 #include "scorpio_utils/threading/signal.hpp"
@@ -307,7 +308,7 @@ private:
   // bits in the connection's stream masks (a stream can be destroyed before it is ever activated)
   bool _activated;
   Orderer<std::pair<MessageHeader, std::vector<uint8_t>>> _orderer;
-  std::shared_ptr<logger::Logger> _logger;
+  threading::AtomicSharedPtr<logger::Logger> _logger;
   struct UnreliableData {
     int64_t receive_time;
     MessageHeader header;
@@ -433,11 +434,13 @@ public:
            std::optional{ _last_panic_time.load(std::memory_order_relaxed) } :
            std::nullopt;
   }
+  /// Works at any time. A thread that is logging finishes its message with the old logger, and may be the one that
+  /// destroys it.
   SCU_ALWAYS_INLINE void set_logger(std::shared_ptr<logger::Logger> logger) noexcept {
-    _logger = std::move(logger);
+    _logger.store(std::move(logger));
   }
   SCU_ALWAYS_INLINE auto get_logger() const noexcept {
-    return _logger;
+    return _logger.load();
   }
   SCU_ALWAYS_INLINE auto get_connection() const noexcept {
     return _parent;
@@ -486,7 +489,7 @@ private:
   std::atomic<uint64_t> _send_partial_heartbeat_count;
   std::mutex _panic_mutex;
   threading::Signal _start_signal;
-  std::shared_ptr<logger::Logger> _logger;
+  threading::AtomicSharedPtr<logger::Logger> _logger;
   std::atomic<uint64_t> _retransmission_count;
   std::atomic<uint64_t> _received_bytes;
   std::atomic<uint64_t> _send_bytes;
@@ -678,11 +681,13 @@ public:
            std::optional{ _last_panic_time.load(std::memory_order_relaxed) } :
            std::nullopt;
   }
+  /// Works at any time. A thread that is logging finishes its message with the old logger, and may be the one that
+  /// destroys it.
   SCU_ALWAYS_INLINE void set_logger(std::shared_ptr<logger::Logger> logger) noexcept {
-    _logger = std::move(logger);
+    _logger.store(std::move(logger));
   }
   SCU_ALWAYS_INLINE auto get_logger() const noexcept {
-    return _logger;
+    return _logger.load();
   }
   SCU_ALWAYS_INLINE auto get_socket() const noexcept {
     return _parent;
@@ -708,7 +713,7 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
   std::atomic<bool> _auto_accept_streams;
   std::atomic<bool> _stop;
   threading::Signal _start_signal;
-  std::shared_ptr<logger::Logger> _logger;
+  threading::AtomicSharedPtr<logger::Logger> _logger;
 
   std::string _panic_message;
   std::atomic<bool> _panic;
@@ -916,11 +921,13 @@ public:
            std::nullopt;
   }
 
+  /// Works at any time. A thread that is logging finishes its message with the old logger, and may be the one that
+  /// destroys it.
   SCU_ALWAYS_INLINE void set_logger(std::shared_ptr<logger::Logger> logger) noexcept {
-    _logger = std::move(logger);
+    _logger.store(std::move(logger));
   }
   SCU_ALWAYS_INLINE auto get_logger() const noexcept {
-    return _logger;
+    return _logger.load();
   }
 };
 }  // namespace scorpio_utils::network
