@@ -36,7 +36,8 @@
 #include "scorpio_utils/testing/mock_time_provider.hpp"
 #endif
 
-#define SCU_UDP_MAX_PACKET_SIZE (512)
+// The smallest packet size an application can choose. Control packets have to fit, they are never split.
+#define SCU_UDP_MIN_PACKET_SIZE (64)
 #ifndef SCU_UDP_QOS_DEPTH_SAFETY_BUFFER
 #define SCU_UDP_QOS_DEPTH_SAFETY_BUFFER (4096)
 #endif
@@ -227,6 +228,11 @@ struct ScorpioUdpSettings {
   int64_t timeout = SCU_UDP_TIMEOUT;
   /// A stream the peer has not accepted within this time fails
   int64_t create_retry_period = SCU_UDP_CREATE_RETRY_PERIOD;
+  /// The largest packet this side sends, in bytes, from SCU_UDP_MIN_PACKET_SIZE to SCU_UDP_MAX_PACKET_SIZE and at most
+  /// what the socket can carry (`DatagramSocket::max_datagram_size()`). Larger messages are split into several packets.
+  /// An unreliable message is lost when one of its packets is, so keep those within one packet on a link that loses
+  /// many. Receiving always works up to SCU_UDP_MAX_PACKET_SIZE.
+  size_t max_packet_size = SCU_UDP_MAX_PACKET_SIZE;
 };
 
 /// Why ScorpioUdpStream::send() did not send a message
@@ -969,5 +975,6 @@ std::optional<std::pair<size_t, std::vector<std::vector<uint8_t>>>> generate_pac
   std::atomic<size_t>& sequence_number,
   scorpio_utils::network::Code code,
   const std::vector<uint8_t>& data,
-  std::optional<scorpio_utils::network::StreamEpoch> stream_epoch = std::nullopt);
+  std::optional<scorpio_utils::network::StreamEpoch> stream_epoch = std::nullopt,
+  size_t max_packet_size = SCU_UDP_MAX_PACKET_SIZE);
 #endif
