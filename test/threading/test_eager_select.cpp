@@ -37,6 +37,15 @@ using scorpio_utils::threading::EagerSelectTimeout;
 using scorpio_utils::time_provider::SystemTimeProvider;
 using scorpio_utils::time_provider::TimeProvider;
 
+// Gives the selecting thread time on a busy machine. The assertion that follows checks the result.
+template<typename Predicate>
+static void wait_until(Predicate&& predicate) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
 // Mock TimeProvider for testing
 class MockTimeProvider : public TimeProvider {
   std::atomic<int64_t> _current_time{ 0 };
@@ -252,7 +261,7 @@ TEST(EagerSelectTimeout, EagerSelectIntegrationWithTimeout) {
   // Trigger timeout
   time_provider->advance_time(1000000);
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);  // Timeout is second
 }
@@ -282,7 +291,7 @@ TEST(EagerSelectTimeout, SignalBeforeTimeout) {
   // Signal before timeout
   signal.notify_one();
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 0);  // Signal is first
 }
@@ -310,7 +319,7 @@ TEST(EagerSelect, SingleSignal) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return result_received.load(); });
 
   EXPECT_TRUE(result_received.load());
 }
@@ -334,7 +343,7 @@ TEST(EagerSelect, TwoSignalsFirstReady) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal1.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 0);
 }
@@ -358,7 +367,7 @@ TEST(EagerSelect, TwoSignalsSecondReady) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal2.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);
 }
@@ -383,7 +392,7 @@ TEST(EagerSelect, ThreeSignalsMiddleReady) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal2.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);
 }
@@ -454,7 +463,7 @@ TEST(EagerSelect, WithPointers) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal2.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);
 }
@@ -479,7 +488,7 @@ TEST(EagerSelect, MixedPointersAndReferences) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal2.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);
 }
@@ -508,7 +517,7 @@ TEST(EagerSelect, CustomSignalType) {
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   custom1.value = 100;
   custom1.ready = true;
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 0);
 }
@@ -532,7 +541,7 @@ TEST(EagerSelect, CustomSignalVoidReturn) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   custom2.ready = true;
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);
 }
@@ -556,7 +565,7 @@ TEST(EagerSelect, MixedCustomAndBuiltinSignals) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   custom.ready = true;
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);
 }
@@ -627,7 +636,7 @@ TEST(EagerSelect, WithVectorOfSignalPointersMultipleSignals) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal2.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return result_received.load(); });
 
   EXPECT_TRUE(result_received.load());
 }
@@ -656,7 +665,7 @@ TEST(EagerSelect, WithVectorOfSignalPointersFirstElement) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal1.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 0);
 }
@@ -685,7 +694,7 @@ TEST(EagerSelect, WithVectorOfSignalPointersLastElement) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal3.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 0);
 }
@@ -714,7 +723,7 @@ TEST(EagerSelect, WithVectorOfSignalPointersIndividualSignalSelected) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal4.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);
 }
@@ -742,7 +751,7 @@ TEST(EagerSelect, WithArrayOfSignalPointers) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal2.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return result_received.load(); });
 
   EXPECT_TRUE(result_received.load());
 }
@@ -768,7 +777,7 @@ TEST(EagerSelect, WithEmptyRange) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal1.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);  // The individual signal
 }
@@ -801,7 +810,7 @@ TEST(EagerSelect, WithRawPointers) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal2.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);
 }
@@ -828,7 +837,7 @@ TEST(EagerSelect, WithMixedPointersAndValues) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal2.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);
 }
@@ -855,7 +864,7 @@ TEST(EagerSelect, WithAllPointers) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal1.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 0);
 }
@@ -882,7 +891,7 @@ TEST(EagerSelect, WithCustomSignalPointers) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   custom2.ready = true;
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);
 }
@@ -917,7 +926,7 @@ TEST(EagerSelect, RangeWithPointersAndValues) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal3.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);
 }
@@ -950,7 +959,7 @@ TEST(EagerSelect, MultipleRangesAndValues) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal4.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);
 }
@@ -985,7 +994,7 @@ TEST(EagerSelect, RangePointerAndTimeout) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal2.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 0);
 }
@@ -1016,7 +1025,7 @@ TEST(EagerSelect, CustomSignalsWithPointersAndRanges) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal2.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 1);
 }
@@ -1047,7 +1056,7 @@ TEST(EagerSelect, ArrayPointerAndValueCombination) {
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   signal1.notify_one();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_until([&]() { return selected_index.load() != SIZE_MAX; });
 
   EXPECT_EQ(selected_index.load(), 0);
 }
@@ -1077,10 +1086,9 @@ TEST(EagerSelect, RapidMultipleSelections) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 
+  wait_until([&]() { return selections.load() > 15; });
   stop = true;
   signal1.notify_one();  // Unblock selector
-
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
   EXPECT_GT(selections.load(), 15);
 }
@@ -1143,11 +1151,9 @@ TEST(EagerSelect, ProducerConsumerPattern) {
       }
     });
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  wait_until([&]() { return consumed_from_producer1.load() + consumed_from_producer2.load() >= 20; });
   stop = true;
   producer1_ready.notify_one();
-
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
   // Check that we consumed messages from both producers
   int total = consumed_from_producer1.load() + consumed_from_producer2.load();

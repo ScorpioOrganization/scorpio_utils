@@ -8,6 +8,7 @@
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "scorpio_utils/decorators.hpp"
 #include "scorpio_utils/network/scorpio_udp.hpp"
@@ -67,51 +68,60 @@ auto get_client_server_connection(scorpio_utils::network::Port port) {
   return std::pair(std::move(client_connection), std::move(server_connection_opt).value());
 }
 
+template<typename Predicate>
+static bool wait_until(Predicate&& predicate) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (!predicate()) {
+    if (std::chrono::steady_clock::now() > deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
+}
+
 TEST(MockScorpioUdp, BasicSend) {
   const auto port = PORT;
   std::atomic<bool> server_ready(false);
-  scorpio_utils::threading::JThread server([&server_ready, port]() {
+  std::atomic<bool> accepts_streams(false);
+  std::atomic<bool> client_checked(false);
+  scorpio_utils::threading::JThread server([&server_ready, &accepts_streams, &client_checked, port]() {
       auto socket = ScorpioUdp::create(std::make_shared<SimulatedSocket>());
       ASSERT_TRUE(socket->start());
       std::ignore = socket->set_auto_accept(true);
       ASSERT_TRUE(socket->listen(localhost, port));
       server_ready.store(true, std::memory_order_relaxed);
-      std::this_thread::sleep_for(std::chrono::milliseconds(400));
-      auto connection = socket->get_accepted_connection();
-      ASSERT_TRUE(connection.has_value());
+      std::optional<std::shared_ptr<ScorpioUdpConnection>> connection;
+      ASSERT_TRUE(wait_until([&] { return (connection = socket->get_accepted_connection()).has_value(); }));
       connection.value()->set_auto_accept_stream(true);
-      std::this_thread::sleep_for(std::chrono::seconds(3));
+      accepts_streams.store(true, std::memory_order_relaxed);
+      std::optional<std::shared_ptr<ScorpioUdpStream>> stream;
+      ASSERT_TRUE(wait_until([&] { return (stream = connection.value()->get_accepted_stream()).has_value(); }));
       EXPECT_EQ(connection.value()->state(), ScorpioUdpConnection::State::CONNECTED);
-      std::this_thread::sleep_for(std::chrono::seconds(3));
-      auto stream = connection.value()->get_accepted_stream();
-      ASSERT_TRUE(stream.has_value());
       EXPECT_EQ(stream.value()->state(), ScorpioUdpStream::State::CREATED);
-      std::this_thread::sleep_for(std::chrono::seconds(4));
       std::optional<std::vector<uint8_t>> data;
-      EXPECT_NO_THROW(data = stream.value()->receive<false>());
-      ASSERT_TRUE(data.has_value());
+      ASSERT_TRUE(wait_until([&] { return (data = stream.value()->receive<false>()).has_value(); }));
       EXPECT_EQ(data.value(), (std::vector<uint8_t>{ 'H', 'e', 'l', 'l', 'o', ' ', 'W', 'o', 'r', 'l', 'd', '!' }));
-      std::this_thread::sleep_for(std::chrono::seconds(5));
+      // Leaving closes the stream of the client
+      EXPECT_TRUE(wait_until([&] { return client_checked.load(std::memory_order_relaxed); }));
     });
   const auto socket = ScorpioUdp::create(std::make_shared<SimulatedSocket>());
   ASSERT_TRUE(socket->start());
   while (!server_ready.load(std::memory_order_relaxed)) {
     std::this_thread::yield();
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
   const auto connection = socket->connect(localhost, port);
   ASSERT_TRUE(connection);
-  std::this_thread::sleep_for(std::chrono::seconds(1));
-  EXPECT_EQ(connection->state(), ScorpioUdpConnection::State::CONNECTED);
-  std::this_thread::sleep_for(std::chrono::seconds(1));
+  EXPECT_TRUE(wait_until([&] { return connection->state() == ScorpioUdpConnection::State::CONNECTED; }));
+  ASSERT_TRUE(wait_until([&] { return accepts_streams.load(std::memory_order_relaxed); }));
   const auto stream = connection->create_stream(1, { 0, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED });
   ASSERT_TRUE(stream);
-  std::this_thread::sleep_for(std::chrono::seconds(2));
+  EXPECT_TRUE(wait_until([&] { return stream->is_active(); }));
   EXPECT_EQ(connection->state(), ScorpioUdpConnection::State::CONNECTED);
-  EXPECT_TRUE(stream->is_active());
   EXPECT_TRUE(stream->is_alive());
   ASSERT_TRUE(stream->send(std::vector<uint8_t>{ 'H', 'e', 'l', 'l', 'o', ' ', 'W', 'o', 'r', 'l', 'd', '!' }));
   EXPECT_EQ(stream->state(), ScorpioUdpStream::State::CREATED);
+  client_checked.store(true, std::memory_order_relaxed);
   // Join the server while the client (socket/connection/stream) is still alive, so the server's
   // connection stays open when it calls get_accepted_stream() instead of throwing ClosedChannelException.
   server.join();

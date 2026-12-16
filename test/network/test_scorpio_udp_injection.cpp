@@ -497,12 +497,13 @@ TEST_F(ScorpioUdpInjection, StreamCreatedBeforeTheRejectionFails) {
   const auto [client_socket, server_socket] = MemorySocket::create_pair();
   const auto client = ScorpioUdp::create(client_socket);
   const auto server = ScorpioUdp::create(server_socket);
-  ASSERT_TRUE(server->start());
   ASSERT_TRUE(client->start());
-  ASSERT_TRUE(server->listen(localhost, SERVER_PORT).is_ok());
   const auto connection = client->connect(localhost, SERVER_PORT);
   const auto stream = connection->create_stream(1, { 0, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED });
   ASSERT_TRUE(stream);
+  // Only now: the rejection must not arrive before the stream exists. The client repeats its request.
+  ASSERT_TRUE(server->start());
+  ASSERT_TRUE(server->listen(localhost, SERVER_PORT).is_ok());
   EXPECT_TRUE(wait_until([&] { return stream->is_panic(); }));
   EXPECT_EQ(connection->state(), ScorpioUdpConnection::State::REJECTED);
 }
@@ -572,7 +573,8 @@ TEST_F(ScorpioUdpInjection, CreateStreamDoesNotBlockWithoutAPeer) {
       }
       finished.store(true);
     });
-  EXPECT_TRUE(wait_until([&] { return finished.load(); }));
+  // A blocked thread never finishes, but a slow machine can need long for so many streams
+  EXPECT_TRUE(wait_until([&] { return finished.load(); }, std::chrono::seconds(60)));
   // Unblocks the thread when the test failed
   EXPECT_TRUE(connection->close());
   creator.join();
@@ -654,9 +656,12 @@ TEST_F(ScorpioUdpInjection, AStreamDroppedBeforeItsCreationSendsNothing) {
 // One thread takes what it can get while the other one lets go of the server, at a different moment every round
 TEST_F(ScorpioUdpInjection, ReleaseWhileTaking) {
   constexpr int ROUNDS = 30;
+  // Up to this many more, each twice as long as the last, for machines too slow to take a stream in the normal ones
+  constexpr int EXTRA_ROUNDS = 6;
   int connections = 0;
   int streams = 0;
-  for (int i = 0; i < ROUNDS; ++i) {
+  for (int i = 0; i < ROUNDS || (streams == 0 && i < ROUNDS + EXTRA_ROUNDS); ++i) {
+    const auto duration = std::chrono::milliseconds(i < ROUNDS ? 5 * i : (5 * ROUNDS) << (i - ROUNDS + 1));
     auto [client_socket, server_socket] = MemorySocket::create_pair();
     const std::weak_ptr<DatagramSocket> server_socket_weak = server_socket;
     Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
@@ -664,9 +669,9 @@ TEST_F(ScorpioUdpInjection, ReleaseWhileTaking) {
     ASSERT_NO_FATAL_FAILURE(link.start());
     const auto stream =
       link.client_connection->create_stream(1, { 0, ScorpioUdpStream::StreamQoS::Reliability::UNRELIABLE });
-    std::thread taker([&connections, &streams, server = link.server, i]() mutable {
+    std::thread taker([&connections, &streams, server = link.server, duration]() mutable {
         // A new connection needs about 50 ms until it accepts a stream
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5 * i);
+        const auto deadline = std::chrono::steady_clock::now() + duration;
         std::optional<std::shared_ptr<ScorpioUdpConnection>> connection;
         while (!connection && std::chrono::steady_clock::now() < deadline) {
           connection = server->get_accepted_connection();
