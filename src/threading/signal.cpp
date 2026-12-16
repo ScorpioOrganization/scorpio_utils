@@ -32,13 +32,13 @@ using scorpio_utils::threading::Signal;
 
 void Signal::notify(int count) {
   SCU_ASSUME(count > 0);
-  _futex.fetch_add(count, std::memory_order_relaxed);
+  _futex.fetch_add(count, std::memory_order_release);
   SCU_UNLIKELY_THROW_IF(::syscall(SYS_futex, &_futex, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, count, nullptr, nullptr, 0) < 0,
     SignalException, "Futex wake failed: "s + std::strerror(errno));
 }
 
 void Signal::close() {
-  _futex.store(SCU_AS(int, -1e9), std::memory_order_relaxed);
+  _futex.store(SCU_AS(int, -1e9), std::memory_order_release);
   SCU_UNLIKELY_THROW_IF(::syscall(
     SYS_futex, &_futex, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, INT32_MAX, nullptr, nullptr, 0) < 0, SignalException,
     "Futex wake failed: "s + std::strerror(errno));
