@@ -36,7 +36,8 @@ TEST(LazyTimeProvider, BasicUsage) {
   EXPECT_EQ(time_provider.get_time_offset(), base_offset * 2);
   std::this_thread::sleep_for(std::chrono::nanoseconds(time_provider.get_time_offset()));
   time = time_provider.get_time();
-  std::this_thread::sleep_for(std::chrono::nanoseconds(time_provider.get_time_offset()));
+  // Twice the period: after just one the next update can still be on its way
+  std::this_thread::sleep_for(std::chrono::nanoseconds(time_provider.get_time_offset() * 2));
   next_time = time_provider.get_time();
   EXPECT_GT(next_time, time);
   EXPECT_LT((next_time - time) % time_provider.get_time_offset(), base_offset);

@@ -14,6 +14,7 @@
 
 #include "memory_socket.hpp"
 #include "scorpio_udp_threads.hpp"
+#include "scorpio_utils/logger/logger.hpp"
 #include "scorpio_utils/network/datagram_socket.hpp"
 #include "scorpio_utils/network/scorpio_udp.hpp"
 #include "scorpio_utils/threading/channel.hpp"
@@ -496,12 +497,13 @@ TEST_F(ScorpioUdpInjection, StreamCreatedBeforeTheRejectionFails) {
   const auto [client_socket, server_socket] = MemorySocket::create_pair();
   const auto client = ScorpioUdp::create(client_socket);
   const auto server = ScorpioUdp::create(server_socket);
-  ASSERT_TRUE(server->start());
   ASSERT_TRUE(client->start());
-  ASSERT_TRUE(server->listen(localhost, SERVER_PORT).is_ok());
   const auto connection = client->connect(localhost, SERVER_PORT);
   const auto stream = connection->create_stream(1, { 0, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED });
   ASSERT_TRUE(stream);
+  // Only now: the rejection must not arrive before the stream exists. The client repeats its request.
+  ASSERT_TRUE(server->start());
+  ASSERT_TRUE(server->listen(localhost, SERVER_PORT).is_ok());
   EXPECT_TRUE(wait_until([&] { return stream->is_panic(); }));
   EXPECT_EQ(connection->state(), ScorpioUdpConnection::State::REJECTED);
 }
@@ -571,7 +573,8 @@ TEST_F(ScorpioUdpInjection, CreateStreamDoesNotBlockWithoutAPeer) {
       }
       finished.store(true);
     });
-  EXPECT_TRUE(wait_until([&] { return finished.load(); }));
+  // A blocked thread never finishes, but a slow machine can need long for so many streams
+  EXPECT_TRUE(wait_until([&] { return finished.load(); }, std::chrono::seconds(60)));
   // Unblocks the thread when the test failed
   EXPECT_TRUE(connection->close());
   creator.join();
@@ -653,9 +656,12 @@ TEST_F(ScorpioUdpInjection, AStreamDroppedBeforeItsCreationSendsNothing) {
 // One thread takes what it can get while the other one lets go of the server, at a different moment every round
 TEST_F(ScorpioUdpInjection, ReleaseWhileTaking) {
   constexpr int ROUNDS = 30;
+  // Up to this many more, each twice as long as the last, for machines too slow to take a stream in the normal ones
+  constexpr int EXTRA_ROUNDS = 6;
   int connections = 0;
   int streams = 0;
-  for (int i = 0; i < ROUNDS; ++i) {
+  for (int i = 0; i < ROUNDS || (streams == 0 && i < ROUNDS + EXTRA_ROUNDS); ++i) {
+    const auto duration = std::chrono::milliseconds(i < ROUNDS ? 5 * i : (5 * ROUNDS) << (i - ROUNDS + 1));
     auto [client_socket, server_socket] = MemorySocket::create_pair();
     const std::weak_ptr<DatagramSocket> server_socket_weak = server_socket;
     Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
@@ -663,9 +669,9 @@ TEST_F(ScorpioUdpInjection, ReleaseWhileTaking) {
     ASSERT_NO_FATAL_FAILURE(link.start());
     const auto stream =
       link.client_connection->create_stream(1, { 0, ScorpioUdpStream::StreamQoS::Reliability::UNRELIABLE });
-    std::thread taker([&connections, &streams, server = link.server, i]() mutable {
+    std::thread taker([&connections, &streams, server = link.server, duration]() mutable {
         // A new connection needs about 50 ms until it accepts a stream
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5 * i);
+        const auto deadline = std::chrono::steady_clock::now() + duration;
         std::optional<std::shared_ptr<ScorpioUdpConnection>> connection;
         while (!connection && std::chrono::steady_clock::now() < deadline) {
           connection = server->get_accepted_connection();
@@ -720,6 +726,46 @@ TEST_F(ScorpioUdpInjection, ReleaseWithAFullQueueOnAStuckLink) {
   link.client_connection.reset();
   link.client.reset();
   EXPECT_TRUE(released(client_socket_weak));
+}
+
+class CountingLogger : public scorpio_utils::logger::Logger {
+  // Shared: a thread can still use a logger that was replaced already
+  std::shared_ptr<std::atomic<size_t>> _messages;
+
+public:
+  explicit CountingLogger(std::shared_ptr<std::atomic<size_t>> messages)
+  : _messages(std::move(messages)) { }
+  void log(Level, std::string&&) override {
+    _messages->fetch_add(1, std::memory_order_relaxed);
+  }
+};
+
+// The threads log all the time, so a logger can be replaced (or removed) while one of them is using it
+TEST_F(ScorpioUdpInjection, LoggersAreReplacedWhileInUse) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+
+  const auto messages = std::make_shared<std::atomic<size_t>>(0);
+  const auto set_loggers = [&](const auto& make) {
+      link.server->set_logger(make());
+      link.server_connection->set_logger(make());
+      link.server_stream->set_logger(make());
+      link.client->set_logger(make());
+      link.client_connection->set_logger(make());
+      link.client_stream->set_logger(make());
+    };
+  const std::vector<uint8_t> data(100, 7);
+  for (size_t i = 0; i < 300; ++i) {
+    ASSERT_TRUE(link.client_stream->send(data).is_ok()) << "Message " << i;
+    set_loggers([&]() { return std::make_shared<CountingLogger>(messages); });
+    ASSERT_EQ(receive(link.server_stream), data) << "Message " << i;
+    if (i % 2 == 0) {
+      set_loggers([]() { return nullptr; });
+      EXPECT_EQ(link.server_connection->get_logger(), nullptr);
+    }
+  }
+  EXPECT_GT(messages->load(std::memory_order_relaxed), 0u);
 }
 
 TEST_F(ScorpioUdpInjection, PanickedCannotBeUsedAgain) {

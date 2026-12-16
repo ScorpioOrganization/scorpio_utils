@@ -9,17 +9,31 @@
 #include "scorpio_utils/expected.hpp"
 #include "scorpio_utils/network/datagram_socket.hpp"
 #include "scorpio_utils/network/ip.hpp"
+#include "scorpio_utils/threading/atomic_shared_ptr.hpp"
 #include "scorpio_utils/types.hpp"
 
 namespace scorpio_utils::network {
 /// DatagramSocket over an IPv4 UDP socket of the operating system
 class UdpSocket final : public DatagramSocket {
-  std::atomic<int> _socket_fd;
-  std::atomic<bool> _is_bound;
+  // Everyone who uses the descriptor holds a reference, the last one closes it. Closed earlier, its number could belong
+  // to another file or socket by the time a thread passes it to the system.
+  struct Descriptor {
+    const int fd;
+    std::atomic<bool> is_bound;
+
+    SCU_ALWAYS_INLINE explicit Descriptor(int descriptor)
+    : fd(descriptor), is_bound(false) { }
+    ~Descriptor();
+
+    SCU_UNCOPYBLE(Descriptor);
+    SCU_UNMOVABLE(Descriptor);
+  };
+
+  // Null while the socket is closed
+  threading::AtomicSharedPtr<Descriptor> _descriptor;
 
 public:
-  SCU_ALWAYS_INLINE UdpSocket()
-  : _socket_fd(-1), _is_bound(false) { }
+  UdpSocket() = default;
 
   explicit UdpSocket(bool open);
 
@@ -32,11 +46,15 @@ public:
   }
 
   SCU_ALWAYS_INLINE bool is_open() const noexcept override {
-    return _socket_fd.load(std::memory_order_relaxed) >= 0;
+    return _descriptor.load() != nullptr;
   }
 
   Expected<Success, std::string> open() override;
 
+  /**
+   * Does not wait for `send()` and `receive()` on other threads, but wakes them. The descriptor, and with it the port,
+   * is released once they have returned.
+   */
   bool close() noexcept override;
 
   Expected<Success, std::string> bind(
@@ -52,7 +70,8 @@ public:
   Expected<UdpMessageInfo, std::string> receive(uint8_t* data, size_t size) override;
 
   SCU_ALWAYS_INLINE bool is_bound() const noexcept override {
-    return _is_bound.load(std::memory_order_relaxed);
+    const auto descriptor = _descriptor.load();
+    return descriptor && descriptor->is_bound.load(std::memory_order_relaxed);
   }
 };
 }  // namespace scorpio_utils::network

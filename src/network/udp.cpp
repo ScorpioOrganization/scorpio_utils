@@ -9,6 +9,7 @@ extern "C" {
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <utility>
@@ -20,6 +21,10 @@ using scorpio_utils::Expected;
 using scorpio_utils::Success;
 using scorpio_utils::network::UdpMessageInfo;
 using scorpio_utils::network::UdpSocket;
+
+UdpSocket::Descriptor::~Descriptor() {
+  std::ignore = ::close(fd);
+}
 
 UdpSocket::UdpSocket(bool open)
 : UdpSocket() {
@@ -37,36 +42,32 @@ UdpSocket::UdpSocket(Ipv4 local_ip, Port local_port)
 
 Expected<Success, std::string> UdpSocket::open() {
   std::ignore = close();
-  _socket_fd.store(::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP), std::memory_order_relaxed);
-  if (SCU_UNLIKELY(!is_open())) {
+  const int fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (SCU_UNLIKELY(fd < 0)) {
     return Unexpected("Failed to create UDP socket: "s + std::strerror(errno));
   }
+  _descriptor.store(std::make_shared<Descriptor>(fd));
   return Success::instance();
 }
 
 bool UdpSocket::close() noexcept {
-  int expected = _socket_fd.load(std::memory_order_relaxed);
-  if (expected < 0 ||
-    !_socket_fd.compare_exchange_strong(expected, -1, std::memory_order_relaxed, std::memory_order_relaxed)) {
+  const auto descriptor = _descriptor.exchange(nullptr);
+  if (!descriptor) {
     return false;
   }
-  std::ignore = ::shutdown(expected, SHUT_RDWR);
-  // The descriptor itself must be released too, or every open/close cycle
-  // (e.g. an application recreating the stack after a panic) leaks an fd until
-  // the process runs out of them.
-  std::ignore = ::close(expected);
-  _is_bound.store(false, std::memory_order_relaxed);
+  // Wakes a receive() that waits on another thread, and lets one that is about to wait return at once
+  std::ignore = ::shutdown(descriptor->fd, SHUT_RDWR);
   return true;
 }
 
 Expected<Success, std::string> UdpSocket::bind(
   Ipv4 local_ip,
   Port local_port) {
-  const auto fd = _socket_fd.load(std::memory_order_relaxed);
-  if (SCU_UNLIKELY(fd < 0)) {
+  const auto descriptor = _descriptor.load();
+  if (SCU_UNLIKELY(!descriptor)) {
     return Unexpected("Socket is not valid"s);
   }
-  if (_is_bound.load(std::memory_order_relaxed)) {
+  if (descriptor->is_bound.load(std::memory_order_relaxed)) {
     return Unexpected("Socket is already bound"s);
   }
   struct sockaddr_in addr;
@@ -74,23 +75,21 @@ Expected<Success, std::string> UdpSocket::bind(
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = local_ip.ip_network();
   addr.sin_port = htons(local_port);
-  if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr))) {
+  if (::bind(descriptor->fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr))) {
     return Unexpected("Failed to bind UDP socket: "s + std::strerror(errno));
   }
-  _is_bound.store(true, std::memory_order_relaxed);
+  descriptor->is_bound.store(true, std::memory_order_relaxed);
   return Success::instance();
 }
 
 UdpSocket::UdpSocket(UdpSocket&& other)
-: _socket_fd(other._socket_fd.exchange(-1, std::memory_order_relaxed)),
-  _is_bound(other._is_bound.exchange(false, std::memory_order_relaxed)) {
+: _descriptor(other._descriptor.exchange(nullptr)) {
 }
 
 UdpSocket& UdpSocket::operator=(UdpSocket&& other) {
   if (this != &other) {
     std::ignore = close();
-    _socket_fd.store(other._socket_fd.exchange(-1, std::memory_order_relaxed));
-    _is_bound.store(other._is_bound.exchange(false, std::memory_order_relaxed));
+    _descriptor.store(other._descriptor.exchange(nullptr));
   }
   return *this;
 }
@@ -100,8 +99,8 @@ SCU_HOT Expected<size_t, std::string> UdpSocket::send(
   size_t size,
   Ipv4 remote_ip,
   Port remote_port) {
-  const auto fd = _socket_fd.load(std::memory_order_relaxed);
-  if (SCU_UNLIKELY(fd < 0)) {
+  const auto descriptor = _descriptor.load();
+  if (SCU_UNLIKELY(!descriptor)) {
     return Unexpected("Socket is not valid"s);
   }
   struct sockaddr_in addr;
@@ -110,7 +109,8 @@ SCU_HOT Expected<size_t, std::string> UdpSocket::send(
   addr.sin_addr.s_addr = remote_ip.ip_network();
   addr.sin_port = htons(remote_port);
   for (int attempt = 0; ; ++attempt) {
-    const auto count = ::sendto(fd, data, size, 0, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+    const auto count = ::sendto(descriptor->fd, data, size, 0, reinterpret_cast<struct sockaddr*>(&addr),
+      sizeof(addr));
     if (SCU_LIKELY(count >= 0)) {
       return SCU_AS(size_t, count);
     }
@@ -145,13 +145,14 @@ SCU_HOT Expected<size_t, std::string> UdpSocket::send(
 SCU_HOT Expected<UdpMessageInfo, std::string> UdpSocket::receive(
   uint8_t* data,
   size_t size) {
-  const auto fd = _socket_fd.load(std::memory_order_relaxed);
-  if (SCU_UNLIKELY(fd < 0)) {
+  const auto descriptor = _descriptor.load();
+  if (SCU_UNLIKELY(!descriptor)) {
     return Unexpected("Socket is closed"s);
   }
   struct sockaddr_in addr;
   socklen_t addr_len = sizeof(addr);
-  auto count = ::recvfrom(fd, data, size, 0, reinterpret_cast<struct sockaddr*>(&addr), &addr_len);
+  auto count = ::recvfrom(descriptor->fd, data, size, 0, reinterpret_cast<struct sockaddr*>(&addr),
+      &addr_len);
   if (SCU_UNLIKELY(count < 0)) {
     switch (errno) {
       case EINTR:

@@ -117,21 +117,40 @@ if(BUILD_TESTING)
   # fails the test (-fno-sanitize-recover: UBSan aborts instead of printing and going on). The installed libraries
   # stay uninstrumented, because a process that loads an ASan library must have the ASan runtime loaded first: the
   # tests link sanitized copies of them instead, built from the same sources (<library>_sanitized).
-  set(SCU_SANITIZER_FLAGS -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+  # ThreadSanitizer finds data races, but cannot share a build with ASan, so it needs a build of its own.
+  set(SCU_SANITIZER "address" CACHE STRING
+    "What the tests are built with: address (AddressSanitizer and UndefinedBehaviorSanitizer) or thread (ThreadSanitizer)")
+  set_property(CACHE SCU_SANITIZER PROPERTY STRINGS address thread)
+  if(SCU_SANITIZER STREQUAL "address")
+    set(SCU_SANITIZER_FLAGS -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    # Test executables also print the stack of a UBSan report
+    set(SCU_SANITIZER_ENVIRONMENT "UBSAN_OPTIONS=print_stacktrace=1")
+  elseif(SCU_SANITIZER STREQUAL "thread")
+    set(SCU_SANITIZER_FLAGS -fsanitize=thread -fno-omit-frame-pointer)
+    # history_size: remember more of what the other thread did, or reports lack its stack
+    # report_signal_unsafe: backward_ros prints the stack of a crash from its signal handler and allocates there. That
+    # gave 600 MB of reports for one death test.
+    set(SCU_SANITIZER_ENVIRONMENT "TSAN_OPTIONS=history_size=7 second_deadlock_stack=1 report_signal_unsafe=0")
+  else()
+    message(FATAL_ERROR "SCU_SANITIZER must be address or thread, not '${SCU_SANITIZER}'")
+  endif()
   # GCC documents that the sanitizers raise false -Wmaybe-uninitialized positives (GCC 13 reports one in
   # std::variant<int, double, std::string>); the uninstrumented library builds keep the warning
   set(SCU_SANITIZER_COMPILE_FLAGS ${SCU_SANITIZER_FLAGS})
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     list(APPEND SCU_SANITIZER_COMPILE_FLAGS -Wno-maybe-uninitialized)
+    if(SCU_SANITIZER STREQUAL "thread")
+      # ThreadSanitizer does not understand std::atomic_thread_fence (future.hpp), GCC warns about it
+      list(APPEND SCU_SANITIZER_COMPILE_FLAGS -Wno-tsan)
+    endif()
   endif()
   function(scu_sanitize TARGET)
     target_compile_options(${TARGET} PRIVATE ${SCU_SANITIZER_COMPILE_FLAGS})
     target_link_options(${TARGET} PUBLIC ${SCU_SANITIZER_FLAGS})
   endfunction()
-  # Test executables also print the stack of a UBSan report
   function(scu_sanitize_test TEST_NAME)
     scu_sanitize(${TEST_NAME})
-    set_property(TEST ${TEST_NAME} APPEND PROPERTY ENVIRONMENT "UBSAN_OPTIONS=print_stacktrace=1")
+    set_property(TEST ${TEST_NAME} APPEND PROPERTY ENVIRONMENT "${SCU_SANITIZER_ENVIRONMENT}")
   endfunction()
 
   set(SANITIZED_LIBRARY_LIST)
@@ -183,6 +202,7 @@ if(BUILD_TESTING)
     ros/test_ros_variable.cpp
     testing/test_lifetime_helper.cpp
     threading/test_and_then.cpp
+    threading/test_atomic_shared_ptr.cpp
     threading/test_channel.cpp
     threading/test_eager_select.cpp
     threading/test_jthread.cpp
@@ -209,6 +229,20 @@ if(BUILD_TESTING)
     test_visitor_overloading_helper.cpp
   )
 
+  if(SCU_SANITIZER STREQUAL "thread")
+    list(REMOVE_ITEM TESTS_NAMES
+      # Known bugs that are not fixed yet. Remove a test from here together with its bug:
+      # - ThreadPool::add_task() can lose the wakeup of a worker, so the task waits for the next one
+      # - nothing orders the last accesses of the workers before ~ThreadPool
+      # - and_map() of a WaitGroup that got empty before close() never completes
+      threading/test_and_then.cpp
+      threading/test_thread_pool.cpp
+      threading/test_wait_group.cpp
+      # Over 200 reports about locks inside FastDDS and spdlog, which are not built with ThreadSanitizer
+      ros/test_ros_variable.cpp
+    )
+  endif()
+
   # Add all tests using the macro
   foreach(PATH_TO_TEST ${TESTS_NAMES})
     get_filename_component(TEST_NAME ${PATH_TO_TEST} NAME_WE)
@@ -222,6 +256,8 @@ if(BUILD_TESTING)
   # Real-socket integration suite runs 6 sleep-dominated cases sequentially (~60s),
   # right on the ament_add_gtest 60s default. Give it a generous budget.
   set_tests_properties(test_scorpio_udp PROPERTIES TIMEOUT 180)
+  # About 25 s with ThreadSanitizer on a laptop
+  set_tests_properties(test_scorpio_udp_injection PROPERTIES TIMEOUT 180)
 
   # Socket on a network simulated in the test process
   foreach(TEST_NAME test_udp test_scorpio_udp_mock)
@@ -267,6 +303,10 @@ if(BUILD_TESTING)
   ament_add_gtest(test_scorpio_udp_framework test/network/test_scorpio_udp_framework.cpp TIMEOUT 400)
   target_link_libraries(test_scorpio_udp_framework network_mock_time ${SANITIZED_SUPPORT_LIBRARIES})
   scu_sanitize_test(test_scorpio_udp_framework)
+  if(SCU_SANITIZER STREQUAL "thread")
+    # About 225 s on a laptop
+    set_tests_properties(test_scorpio_udp_framework PROPERTIES TIMEOUT 900)
+  endif()
 endif()
 
 ament_export_include_directories(include

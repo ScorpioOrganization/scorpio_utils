@@ -170,6 +170,33 @@ TEST(Channel, HighLoad) {
   }
 }
 
+// The place a sender gets and the slot it writes to can come from different receive() calls, so the channel itself has
+// to order the last use of a slot before its next one. On x86 only ThreadSanitizer sees when it does not.
+TEST(Channel, ReusedSlotsWithOneReceiver) {
+  constexpr size_t SENDERS = 4;
+  constexpr size_t MESSAGES = 5000;
+  scorpio_utils::threading::Channel<std::vector<size_t>, 2> channel;
+  std::vector<std::thread> senders;
+  for (size_t sender = 0; sender < SENDERS; ++sender) {
+    senders.emplace_back([&channel, sender]() {
+        for (size_t i = 0; i < MESSAGES; ++i) {
+          channel.send<true>(std::vector<size_t>{ sender, i });
+        }
+    });
+  }
+  std::array<size_t, SENDERS> next{ };
+  for (size_t i = 0; i < SENDERS * MESSAGES; ++i) {
+    const auto message = channel.receive<true>();
+    ASSERT_EQ(message.size(), 2u);
+    ASSERT_LT(message[0], SENDERS);
+    EXPECT_EQ(message[1], next[message[0]]++) << "Messages of sender " << message[0] << " out of order";
+  }
+  for (auto& sender : senders) {
+    sender.join();
+  }
+  EXPECT_TRUE(channel.is_empty());
+}
+
 TEST(Channel, CopyOnlyType) {
   class CopyOnly {
     int value;

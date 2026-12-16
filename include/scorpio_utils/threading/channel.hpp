@@ -104,6 +104,8 @@ public:
 private:
   struct alignas (SCU_HARDWARE_DESTRUCTIVE_INTERFERENCE_SIZE) Item {
     alignas(T) std::byte data[sizeof(T)];
+    // Whose turn the slot is. The signals do not order its uses: the place a sender got can come from a receiver that
+    // emptied another slot. So moving on releases and waiting for the turn acquires.
     std::atomic<size_t> seq;
     std::atomic<bool> ready;
   };
@@ -118,7 +120,7 @@ private:
   std::conditional_t<Wait, T, std::optional<T>> get_value() {
     const auto head = _head.fetch_add(1, std::memory_order_relaxed);
     const auto idx = head % Size;
-    while (_buffer[idx].seq.load(std::memory_order_relaxed) != head) {
+    while (_buffer[idx].seq.load(std::memory_order_acquire) != head) {
       std::this_thread::yield();
     }
     while (!_buffer[idx].ready.load(std::memory_order_acquire)) {
@@ -129,7 +131,7 @@ private:
           reinterpret_cast<T*>(&_buffer[idx].data)->~T();
         }
         _buffer[idx].ready.store(false, std::memory_order_relaxed);
-        _buffer[idx].seq.fetch_add(Size, std::memory_order_relaxed);
+        _buffer[idx].seq.fetch_add(Size, std::memory_order_release);
         _send_waiter.notify_one();
       }));
     auto ret_val = reinterpret_cast<T*>(&_buffer[idx].data);
@@ -217,7 +219,7 @@ public:
     }
     const auto tail = _tail.fetch_add(1, std::memory_order_relaxed);
     const auto idx = tail % Size;
-    while (_buffer[idx].seq.load(std::memory_order_relaxed) != tail) {
+    while (_buffer[idx].seq.load(std::memory_order_acquire) != tail) {
       std::this_thread::yield();
     }
     new (&_buffer[idx].data) T(item);
@@ -254,7 +256,7 @@ public:
     }
     const auto tail = _tail.fetch_add(1, std::memory_order_relaxed);
     const auto idx = tail % Size;
-    while (_buffer[idx].seq.load(std::memory_order_relaxed) != tail) {
+    while (_buffer[idx].seq.load(std::memory_order_acquire) != tail) {
       std::this_thread::yield();
     }
     new(&_buffer[idx].data) T(std::forward<T>(item));
