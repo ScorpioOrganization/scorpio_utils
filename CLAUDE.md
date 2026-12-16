@@ -73,7 +73,9 @@ VSCode is configured to format C++ on save with the `zachflower.uncrustify` exte
 
 ### The socket ScorpioUdp runs on
 
-`ScorpioUdp` sends and receives its packets through [`DatagramSocket`](include/scorpio_utils/network/datagram_socket.hpp), an abstract class. `ScorpioUdp::create(logger)` runs over a `UdpSocket` ([udp.hpp](include/scorpio_utils/network/udp.hpp)), `ScorpioUdp::create(socket, logger)` over whatever is passed in. To run it over another link (a radio), implement `DatagramSocket`: the comments in its header are the contract (threads, when `receive()` may return, which errors are fatal, how a link without IP addresses uses `Ipv4`/`Port`, the 512-byte datagrams it has to carry).
+`ScorpioUdp` sends and receives its packets through [`DatagramSocket`](include/scorpio_utils/network/datagram_socket.hpp), an abstract class. `ScorpioUdp::create(logger)` runs over a `UdpSocket` ([udp.hpp](include/scorpio_utils/network/udp.hpp)), `ScorpioUdp::create(socket, logger)` over whatever is passed in. To run it over another link (a radio), implement `DatagramSocket`: the comments in its header are the contract (threads, when `receive()` may return, which errors are fatal, how a link without IP addresses uses `Ipv4`/`Port`). A socket never splits or joins datagrams. It reports the largest one it can carry (`max_datagram_size()`), the application chooses `ScorpioUdpSettings::max_packet_size`, ScorpioUdp splits messages into packets of that size and fails when the socket cannot carry them.
+
+`RadioSocket` ([radio_socket.hpp](include/scorpio_utils/network/radio_socket.hpp)) does this for RFD868x / RFD900x modems: framing ([serial_framing.hpp](include/scorpio_utils/network/serial_framing.hpp)), rate limit and the check of the modem's settings. `UartRadioSocket` and `EthernetRadioSocket` only read and write the bytes. [RADIO_LINK.md](RADIO_LINK.md) has the settings of the modem, the converter and ScorpioUdp.
 
 The threads of a ScorpioUdp use its socket while another one closes it. `UdpSocket` therefore shares its descriptor: `close()` only wakes the others, and the last one that uses the descriptor releases it. Its number must never be freed earlier, the system gives it to the next file or socket. `set_logger()` can replace a logger while the threads use it, so loggers of ScorpioUdp are `AtomicSharedPtr`s and `SCU_LOG` reads them once per message.
 
@@ -82,10 +84,12 @@ The tests plug in their own sockets the same way, all in [test/network/](test/ne
 | Socket | Used by | What it does |
 |---|---|---|
 | `UdpSocket` | `test_udp`, `test_scorpio_udp` | Real loopback UDP |
-| `MemorySocket` | `test_scorpio_udp_injection`, `test_scorpio_udp_accept_queue` | Two sockets joined in memory, can lose every n-th packet or fail |
+| `MemorySocket` | `test_scorpio_udp_injection`, `test_scorpio_udp_accept_queue` | Two sockets joined in memory, can lose packets, carry only small ones or fail |
 | `SimulatedSocket` | `test_udp`, `test_scorpio_udp_mock` | In-process network with addresses and 10-100 ms of random delay (so reordering), no loss |
 | `GmockSocket` | `test_scorpio_udp_gmock` | gmock expectations; compiled with `-std=gnu++17` because gmock needs it |
 | `ScriptedSocket` | `test_scorpio_udp_framework` | Send and receive queues, so tests script the traffic packet by packet |
+
+The radio sockets themselves are tested against a simulated modem (`FakeModem` in `fake_modem.hpp`), on a pseudo terminal or behind a simulated converter (`modem_thread.hpp`). `test_radio_link` runs ScorpioUdp from end to end over both.
 
 The clock is still chosen at compile time. `SCORPIO_UTILS_MOCK_TIME=1` swaps the production `LazyTimeProvider` for `MockTimeProvider` in [scorpio_udp.hpp](include/scorpio_utils/network/scorpio_udp.hpp) and exposes `generate_packets()`, so time-dependent logic (heartbeats, timeouts, retries) is driven by test code. The test library `network_mock_time` is built that way for the gmock, framework and accept queue tests; the other tests link the production sources (`network_sanitized`). When editing ScorpioUdp code, make sure both builds compile and pass.
 
@@ -96,11 +100,14 @@ SCU_UDP_MAX_PACKET_SIZE              = 512
 SCU_UDP_QOS_DEPTH_SAFETY_BUFFER      = 4096
 SCU_UDP_UNRELIABLE_DATA_EXPIRY_NS    = 500'000'000
 SCU_UDP_HEARTBEAT_PERIOD             = 50'000'000  (ns)
+SCU_UDP_RESEND_INTERVAL              = 150'000'000
 SCU_UDP_TIMEOUT                      = 5'000'000'000
 SCU_UDP_CREATE_RETRY_PERIOD          = 5'000'000'000
 SCU_UDP_IDLE_MAX_SLEEP               = 1'000'000  (ns, longest poll sleep of the ScorpioUdp threads while idle)
 SCU_UDP_ACCEPT_QUEUE_SIZE            = 1024  (accepted connections / streams waiting to be taken, no answer to the peer while full)
 ```
+
+Four of them are only defaults: `ScorpioUdp::set_settings()` changes the heartbeat period, resend interval, timeout and create retry period of one ScorpioUdp before `start()`, and its packet size up to `SCU_UDP_MAX_PACKET_SIZE`. Code in `scorpio_udp.cpp` reads `settings()` (or `_settings`) and not these macros. The exceptions are the steps of the shared clock and the wait of a stream in state `NEW`.
 
 Only `~ScorpioUdp` joins the threads of a ScorpioUdp. `ScorpioUdp::stop()` just tells them to end and wakes them
 (closes the channels and the socket). `panic()` runs on one of those threads and calls it, so neither may wait for
@@ -118,7 +125,7 @@ queue of 8 to test that). Control packets that find their send queue full are dr
 only while the link takes packets (`send_unless_stuck()`). Not waiting at all starves retransmissions when the
 application floods the link. Only `ScorpioUdpStream::send()`, on the thread of the application, waits without a limit.
 `~ScorpioUdp` gives the sender thread up to 100 ms to send the control packets still queued (`send_last_packets()`),
-because `stop()` drops them: a lost DISCONNECT leaves the peer waiting for its 5 s timeout.
+because `stop()` drops them: a lost DISCONNECT leaves the peer waiting for its timeout.
 
 ScorpioUdp measures its heartbeats and timeouts on the monotonic clock (its shared `LazyTimeProvider` uses
 `Clock::MONOTONIC`), so a step of the system time cannot fake or delay a timeout; no time goes on the wire.
@@ -130,7 +137,7 @@ which the already connected peer gets its CREATE_STREAM rejected. Its threads ar
 A reliable stream keeps each sent packet in a ring of `depth + SCU_UDP_QOS_DEPTH_SAFETY_BUFFER` slots until the
 peer's heartbeat acknowledges it, then releases it (`retained_packet_count()` shows what is still held); a later
 request for an acknowledged packet is handled like one for an evicted packet (stuck tracking, the stream panics if
-the peer keeps asking for `SCU_UDP_TIMEOUT`). `ScorpioUdpStream::send()` returns `Expected<Success, StreamSendError>`:
+the peer keeps asking for `ScorpioUdpSettings::timeout`). `ScorpioUdpStream::send()` returns `Expected<Success, StreamSendError>`:
 a message whose packets do not all fit the free slots gets `BUFFER_FULL` (nothing sent, no sequence number used, no
 panic: retry once the peer acknowledged more, `is_send_buffer_full(bytes)` checks without sending, lock-free), one
 bigger than the whole ring or than 65537 packets gets `MESSAGE_TOO_LARGE` (no panic either), an inactive stream

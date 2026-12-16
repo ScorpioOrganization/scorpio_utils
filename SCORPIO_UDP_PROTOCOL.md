@@ -1,8 +1,10 @@
 # ScorpioUdp Protocol
 
-ScorpioUdp is a connection-oriented, multiplexed protocol built on top of raw UDP. It adds reliable and unreliable ordered streams, connection handshaking, heartbeat-driven keepalive, and selective retransmission - all within a 512-byte packet budget.
+ScorpioUdp is a connection-oriented, multiplexed protocol built on top of raw UDP. It adds reliable and unreliable ordered streams, connection handshaking, heartbeat-driven keepalive, and selective retransmission - all within a packet budget of 512 bytes, or less if the application chooses so.
 
-Raw UDP is the default transport. The protocol only needs unreliable datagrams, so any `DatagramSocket` ([datagram_socket.hpp](include/scorpio_utils/network/datagram_socket.hpp)) can carry it: pass one to `ScorpioUdp::create(socket, logger)`.
+Raw UDP is the default transport. The protocol only needs unreliable datagrams, so any `DatagramSocket` ([datagram_socket.hpp](include/scorpio_utils/network/datagram_socket.hpp)) can carry it: pass one to `ScorpioUdp::create(socket, logger)`. [RADIO_LINK.md](RADIO_LINK.md) describes the sockets for radio modems and the format they put around each packet.
+
+Packet size and timing can be set per ScorpioUdp with `ScorpioUdp::set_settings()` before `start()`. The values in this document are the defaults. None of them goes on the wire and the two sides may use different ones: a receiver accepts every packet of up to 512 bytes.
 
 ## Architecture
 
@@ -96,7 +98,7 @@ First packet:
 ```
 +----------+--------------+-----------+------------+---------------------+------------------+
 | cmd byte | StreamNumber | SeqNumber | FramesLeft | StreamEpoch (opt.)  |    payload       |
-| (1 byte) |  (2 bytes)   | (4 bytes) | (2 bytes)  |      (1 byte)       | fills to 512 B   |
+| (1 byte) |  (2 bytes)   | (4 bytes) | (2 bytes)  |      (1 byte)       | fills the packet |
 +----------+--------------+-----------+------------+---------------------+------------------+
   FIRST=1, NOT_LAST=1
   StreamEpoch present only for reliable STREAM_DATA
@@ -106,7 +108,7 @@ Middle packets:
 ```
 +----------+--------------+-----------+------------+---------------------+------------------+
 | cmd byte | StreamNumber | SeqNumber | FramesLeft | StreamEpoch (opt.)  |    payload       |
-  FIRST=0, NOT_LAST=1, FramesLeft counts down
+  FIRST=0, NOT_LAST=1, FramesLeft counts down to 0
   StreamEpoch is written into every fragment, not just the first
 ```
 
@@ -167,7 +169,7 @@ period per peer address) in reply to a HEARTBEAT arriving for an address the soc
 no connection for, echoing the heartbeat's connection id. A peer that receives
 `ALREADY_DISCONNECTED` whose id matches its own live CONNECTED connection fails that
 connection immediately ("the other side has no state for me - it must have restarted")
-instead of waiting for the 5 s no-packet timeout. A mismatched id is ignored, so a stale
+instead of waiting for the no-packet timeout (5 s by default). A mismatched id is ignored, so a stale
 reply addressed to a previous incarnation can never tear down a fresh connection.
 
 Both CONNECT and DISCONNECT packets lay out their payload as the subcommand byte followed by the 8-byte connection id:
@@ -419,13 +421,13 @@ Reliable streams use a **NACK-based retransmission** mechanism piggybacked onto 
 3. **Every heartbeat (50ms)**, the receiver encodes its held ranges into a HEARTBEAT packet.
 4. **Sender** reads the HEARTBEAT, finds gaps between the reported ranges, and resends missing packets from `_sent_history`.
 5. **Tail retransmission**: packets above everything the ranges mention (`[end_last, current seq)`) cannot be NACKed - the receiver does not know they exist. The sender proactively resends this unacked tail as well (front-first, bounded by `SCU_UDP_TAIL_RESEND_BUDGET` per heartbeat), so the lost last packets of a burst are still recovered.
-6. **Retransmission throttle**: a packet is never retransmitted more often than once per `SCU_UDP_RESEND_INTERVAL` (measured from its last transmit). Without it, any packet in flight longer than one heartbeat period would be resent on every heartbeat, amplifying congestion into a retransmission storm.
+6. **Retransmission throttle**: a packet is never retransmitted more often than once per `resend_interval` (measured from its last transmit). Without it, any packet in flight longer than one heartbeat period would be resent on every heartbeat, amplifying congestion into a retransmission storm.
 7. **Range validation**: reported ranges must be ascending and can never exceed the sender's current sequence number. A block that violates this (corruption, or a stale incarnation echo) is ignored in its entirety rather than acted upon.
 8. **Full history (sender side only, nothing on the wire)**: a message is sent only when all its packets fit the free part of `_sent_history` (the packets the peer has not acknowledged yet plus the new ones stay within `depth + SCU_UDP_QOS_DEPTH_SAFETY_BUFFER`). Otherwise `ScorpioUdpStream::send()` returns `StreamSendError::BUFFER_FULL` without sending a packet, using a sequence number or panicking the stream, and the caller retries later; `is_send_buffer_full(bytes)` tells without trying. A message that needs more packets than the whole history (or than one message can be split into, 65537) gets `MESSAGE_TOO_LARGE`, also without a panic. Room check and sequence number allocation happen under the history lock, so a message is never sent in part.
 
 ### HEARTBEAT packet payload
 
-A single HEARTBEAT packet carries ACK/NACK state for one or more reliable streams. The command byte appears **once** and is immediately followed by the 8-byte [connection id](#connection-identity). Each reliable stream then contributes one block, packed back-to-back until the 512-byte packet is full.
+A single HEARTBEAT packet carries ACK/NACK state for one or more reliable streams. The command byte appears **once** and is immediately followed by the 8-byte [connection id](#connection-identity). Each reliable stream then contributes one block, packed back-to-back until the packet is full (`max_packet_size`). Streams that do not fit follow in the next heartbeat. A block has only as many ranges as fit, and never a part of one.
 
 ```
 +----------+---------------+     +--------------+-------+-------+------+-------+------+-------+------+----
@@ -445,7 +447,7 @@ The sender reads each stream block in turn and resends every sequence number in 
 
 ### Stuck-resend self-heal
 
-If a requested sequence number has already fallen out of `_sent_history` (evicted by the ring buffer), the sender cannot honor the resend and just logs a warning - this can otherwise loop forever on a reliable-ordered stream. If the peer keeps requesting the **same** out-of-history sequence number continuously for `SCU_UDP_TIMEOUT`, the sender panics its own stream (forcing the peer to eventually rebuild it via a fresh CREATE_STREAM) instead of getting stuck retrying indefinitely.
+If a requested sequence number has already fallen out of `_sent_history` (evicted by the ring buffer), the sender cannot honor the resend and just logs a warning - this can otherwise loop forever on a reliable-ordered stream. If the peer keeps requesting the **same** out-of-history sequence number continuously for `timeout`, the sender panics its own stream (forcing the peer to eventually rebuild it via a fresh CREATE_STREAM) instead of getting stuck retrying indefinitely.
 
 ### Sequence number wrapping
 
@@ -458,7 +460,8 @@ Large messages are split automatically:
 - A single-packet message carries no `FramesLeft` field (`FIRST` set, `NOT_LAST` clear)
 - When fragmented, every packet except the last carries `FramesLeft` (counting down); the first fragment additionally sets the `FIRST` flag
 - The last packet clears `NOT_LAST` and omits `FramesLeft`
-- Usable payload is `512 - header_size`; fragmented packets lose a further 2 bytes to the `FramesLeft` field
+- Usable payload is `max_packet_size - header_size`, the header being 7 bytes, or 8 on a reliable stream; every packet except the last loses a further 2 bytes to the `FramesLeft` field
+- `FramesLeft` is the number of packets after the next one, so it is 0 in the last packet that has it
 - Every packet takes its own sequence number. An empty message is one packet without payload and takes one too
 
 On the receive side:
@@ -467,10 +470,10 @@ On the receive side:
 
 ## Keepalive and Timeout
 
-- A HEARTBEAT is sent every **50ms** from each connection's processing thread.
-- If no packet (of any kind) is received for **5 seconds** (`SCU_UDP_TIMEOUT`), the connection panics and closes. Only packets that passed **connection id validation** count as proof of life; traffic from a mismatched (stale) incarnation is dropped without refreshing the clock.
-- Each **reliable** stream additionally tracks its own last-heartbeat-ACK time independently of the connection: if `SCU_UDP_TIMEOUT` elapses without a heartbeat response covering that stream, only that stream panics (`State::ERROR`) - the connection and its other streams are unaffected.
-- A stream stuck in **CLOSING** for `SCU_UDP_TIMEOUT` (the peer never answers the close) panics instead of retrying forever - a live CLOSING stream pins its stream number, which would otherwise stay unusable.
+- A HEARTBEAT is sent every **50ms** (`heartbeat_period`) from each connection's processing thread.
+- If no packet (of any kind) is received for **5 seconds** (`timeout`), the connection panics and closes. Only packets that passed **connection id validation** count as proof of life; traffic from a mismatched (stale) incarnation is dropped without refreshing the clock.
+- Each **reliable** stream additionally tracks its own last-heartbeat-ACK time independently of the connection: if `timeout` elapses without a heartbeat response covering that stream, only that stream panics (`State::ERROR`) - the connection and its other streams are unaffected.
+- A stream stuck in **CLOSING** for `timeout` (the peer never answers the close) panics instead of retrying forever - a live CLOSING stream pins its stream number, which would otherwise stay unusable.
 - When a **connection** dies (panic, rejection, or any abnormal processing-thread exit), the failure **cascades to every stream** on it, including streams still queued for creation. No stream may outlive its connection in a usable-looking state.
 - When the **ScorpioUdp** itself panics (the socket reported an error, or `start()` could not open it), it closes the socket and its queues and ends its threads. Senders waiting for room in a queue return with an error, and its connections fail when they next use it. This is final: `start()` returns false, `panic_message()` has the reason, the application creates a new ScorpioUdp. Releasing it is safe at any moment, also while the panic is still running.
 - The HEARTBEAT serves double duty: keepalive signal and reliable-stream ACK/NACK carrier.
@@ -478,14 +481,16 @@ On the receive side:
 
 ## Protocol Constants
 
+The first five are the defaults of `ScorpioUdpSettings`.
+
 | Constant | Value | Meaning |
 |----------|-------|---------|
-| `SCU_UDP_MAX_PACKET_SIZE` | 512 bytes | Maximum UDP payload |
+| `SCU_UDP_MAX_PACKET_SIZE` | 512 bytes | Largest packet, always accepted |
 | `SCU_UDP_HEARTBEAT_PERIOD` | 50 ms | Heartbeat interval |
 | `SCU_UDP_TIMEOUT` | 5 s | No-packet timeout before disconnect; also the CLOSING and stuck-resend give-up timeout |
+| `SCU_UDP_RESEND_INTERVAL` | 150 ms (3 heartbeats) | Minimum time between retransmissions of the same packet |
 | `SCU_UDP_CREATE_RETRY_PERIOD` | 5 s | Stream creation give-up timeout (CREATE retried every heartbeat until this elapses) |
 | `SCU_UDP_UNRELIABLE_DATA_EXPIRY_NS` | 500 ms | Expiry for incomplete unreliable fragments |
 | `SCU_UDP_QOS_DEPTH_SAFETY_BUFFER` | 4096 | Extra history slots beyond QoS depth |
 | `SCU_UDP_ACCEPT_QUEUE_SIZE` | 1024 | Accepted connections per ScorpioUdp, and accepted streams per connection, that can wait for the application |
-| `SCU_UDP_RESEND_INTERVAL` | 150 ms (3 heartbeats) | Minimum time between retransmissions of the same packet |
 | `SCU_UDP_TAIL_RESEND_BUDGET` | 64 | Maximum tail retransmissions per heartbeat per stream |
