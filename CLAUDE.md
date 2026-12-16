@@ -29,7 +29,7 @@ colcon test-result --verbose
 
 Compiler flags are strict: `-std=c++17 -Wall -Wextra -Wpedantic -pedantic-errors -Wdeprecated -Wc++17-compat -Wconversion -Wsign-conversion -Wpessimizing-move -Werror`. Any new warning fails the build — fix the root cause instead of suppressing.
 
-Every test is built with AddressSanitizer and UndefinedBehaviorSanitizer (`-fsanitize=address,undefined -fno-sanitize-recover=all`, the `scu_sanitize` / `scu_sanitize_test` functions in [CMakeLists.txt](CMakeLists.txt)), and so is what it tests: `network_mock_time` and `<library>_sanitized`, a copy of every installed library built from the same sources. A sanitizer report fails the test (UBSan aborts instead of printing and going on). The installed libraries are not instrumented, since a process loading an ASan library needs the ASan runtime first. UBSan also changes what GCC can prove about value ranges, so it can raise `-Wconversion` errors a plain build does not (cast explicitly); `-Wmaybe-uninitialized` is off in sanitized GCC builds, whose false positives GCC documents. The ScorpioUdp test programs with real or mock sockets register `WaitForScorpioUdpThreads` ([test/network/scorpio_udp_threads.hpp](test/network/scorpio_udp_threads.hpp)): at exit they wait for every `sudp_*` thread to end, because ScorpioUdp winds down in the background and threads still running at `exit()` use destroyed globals; threads still there after `3 * SCU_UDP_TIMEOUT` fail the program as a leaked ScorpioUdp. An accepted connection nobody takes with `get_accepted_connection()` leaks its ScorpioUdp that way (the queue holds the connection, the connection holds the ScorpioUdp).
+Every test is built with AddressSanitizer and UndefinedBehaviorSanitizer (`-fsanitize=address,undefined -fno-sanitize-recover=all`, the `scu_sanitize` / `scu_sanitize_test` functions in [CMakeLists.txt](CMakeLists.txt)), and so is what it tests: `network_mock_time` and `<library>_sanitized`, a copy of every installed library built from the same sources. A sanitizer report fails the test (UBSan aborts instead of printing and going on). The installed libraries are not instrumented, since a process loading an ASan library needs the ASan runtime first. UBSan also changes what GCC can prove about value ranges, so it can raise `-Wconversion` errors a plain build does not (cast explicitly); `-Wmaybe-uninitialized` is off in sanitized GCC builds, whose false positives GCC documents. The ScorpioUdp test programs with real or mock sockets register `WaitForScorpioUdpThreads` ([test/network/scorpio_udp_threads.hpp](test/network/scorpio_udp_threads.hpp)): at exit they wait for every `sudp_*` thread to end, because ScorpioUdp winds down in the background and threads still running at `exit()` use destroyed globals; threads still there after `3 * SCU_UDP_TIMEOUT` fail the program as a leaked ScorpioUdp.
 
 Linting (mirrors `.github/workflows/ci-core.yml`; CI gates merges to `master`):
 
@@ -69,12 +69,12 @@ The tests plug in their own sockets the same way, all in [test/network/](test/ne
 | Socket | Used by | What it does |
 |---|---|---|
 | `UdpSocket` | `test_udp`, `test_scorpio_udp` | Real loopback UDP |
-| `MemorySocket` | `test_scorpio_udp_injection` | Two sockets joined in memory, can lose every n-th packet or fail |
+| `MemorySocket` | `test_scorpio_udp_injection`, `test_scorpio_udp_accept_queue` | Two sockets joined in memory, can lose every n-th packet or fail |
 | `SimulatedSocket` | `test_udp`, `test_scorpio_udp_mock` | In-process network with addresses and 10-100 ms of random delay (so reordering), no loss |
 | `GmockSocket` | `test_scorpio_udp_gmock` | gmock expectations; compiled with `-std=gnu++17` because gmock needs it |
 | `ScriptedSocket` | `test_scorpio_udp_framework` | Send and receive queues, so tests script the traffic packet by packet |
 
-The clock is still chosen at compile time. `SCORPIO_UTILS_MOCK_TIME=1` swaps the production `LazyTimeProvider` for `MockTimeProvider` in [scorpio_udp.hpp](include/scorpio_utils/network/scorpio_udp.hpp) and exposes `generate_packets()`, so time-dependent logic (heartbeats, timeouts, retries) is driven by test code. The test library `network_mock_time` is built that way for the gmock and framework tests; the other tests link the production sources (`network_sanitized`). When editing ScorpioUdp code, make sure both builds compile and pass.
+The clock is still chosen at compile time. `SCORPIO_UTILS_MOCK_TIME=1` swaps the production `LazyTimeProvider` for `MockTimeProvider` in [scorpio_udp.hpp](include/scorpio_utils/network/scorpio_udp.hpp) and exposes `generate_packets()`, so time-dependent logic (heartbeats, timeouts, retries) is driven by test code. The test library `network_mock_time` is built that way for the gmock, framework and accept queue tests; the other tests link the production sources (`network_sanitized`). When editing ScorpioUdp code, make sure both builds compile and pass.
 
 Compile-time tunables that govern ScorpioUDP behavior (override via `target_compile_definitions` if needed):
 
@@ -86,6 +86,7 @@ SCU_UDP_HEARTBEAT_PERIOD             = 50'000'000  (ns)
 SCU_UDP_TIMEOUT                      = 5'000'000'000
 SCU_UDP_CREATE_RETRY_PERIOD          = 5'000'000'000
 SCU_UDP_IDLE_MAX_SLEEP               = 1'000'000  (ns, longest poll sleep of the ScorpioUdp threads while idle)
+SCU_UDP_ACCEPT_QUEUE_SIZE            = 1024  (accepted connections / streams waiting to be taken, no answer to the peer while full)
 ```
 
 Only `~ScorpioUdp` joins the threads of a ScorpioUdp. `ScorpioUdp::stop()` just tells them to end and wakes them
@@ -93,6 +94,18 @@ Only `~ScorpioUdp` joins the threads of a ScorpioUdp. `ScorpioUdp::stop()` just 
 another thread: the others can be panicking too or be running the destructor. A panic is final, `start()` works once.
 `panic()` ends its thread by throwing, so only those threads may call it. Code that runs on a thread of the application
 (`start()` when `open()` fails) calls `fail()`, which does the same without the throw.
+
+A stream keeps its connection alive and a connection its ScorpioUdp (`_parent`), but only once the application has
+it. What waits in a queue inside the library must never own what the queue belongs to, or nothing is released any more.
+So accepted connections and streams have just `_parent_raw` until `hand_out()` gives them to the application, and the
+ones nobody takes are closed by `~ScorpioUdp` / destroyed with their connection. Library code uses `_parent_raw`.
+For the same reason a library thread must not wait for the application or for a stuck link: it holds a reference
+meanwhile. A request that finds the accept queue full stays unanswered and the peer repeats it (`network_mock_time` has a
+queue of 8 to test that). Control packets that find their send queue full are dropped, and a retransmission waits for room
+only while the link takes packets (`send_unless_stuck()`). Not waiting at all starves retransmissions when the
+application floods the link. Only `ScorpioUdpStream::send()`, on the thread of the application, waits without a limit.
+`~ScorpioUdp` gives the sender thread up to 100 ms to send the control packets still queued (`send_last_packets()`),
+because `stop()` drops them: a lost DISCONNECT leaves the peer waiting for its 5 s timeout.
 
 ScorpioUdp measures its heartbeats and timeouts on the monotonic clock (its shared `LazyTimeProvider` uses
 `Clock::MONOTONIC`), so a step of the system time cannot fake or delay a timeout; no time goes on the wire.

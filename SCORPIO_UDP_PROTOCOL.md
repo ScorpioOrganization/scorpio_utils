@@ -291,6 +291,7 @@ The connection id is **not** a demultiplexing key - a connection is still identi
 How the id is used:
 
 - **CONNECT for an existing connection.** If the stored id matches, the acceptor replies `ALREADY_CONNECTED`. If it differs (a restarted peer reusing the same address with a fresh id), the acceptor **soft-panics its own stale connection and sends nothing back**. The old connection drops to `ERROR` (no longer alive) and is evicted on the next lookup; the initiator keeps retrying CONNECT every heartbeat and gets accepted once the stale entry is gone.
+- **CONNECT while the accept queue is full.** When `SCU_UDP_ACCEPT_QUEUE_SIZE` accepted connections wait for the application to take them, the acceptor **sends nothing back**. The initiator keeps retrying CONNECT every heartbeat and gets accepted once there is room.
 - **ACCEPTED / REJECTED / ALREADY_CONNECTED responses.** Ignored if the id does not match the local connection (`ACCEPTED` with a mismatched id also draws an `ERROR` reply). This prevents a late reply meant for a previous incarnation from advancing the current connection's state.
 - **DISCONNECT.** Accepted (replied `ACCEPTED`, connection closed) only when the id matches a live connection for that address; otherwise the responder replies `ALREADY_DISCONNECTED`. A late DISCONNECT response addressed to a previous incarnation is therefore ignored and cannot tear down a freshly re-established connection.
 - **CREATE_STREAM / CLOSE_STREAM / HEARTBEAT.** All three also carry the connection id (see [Stream creation handshake](#stream-creation-handshake), [Stream closure](#stream-closure), [HEARTBEAT packet payload](#heartbeat-packet-payload)). Unlike CONNECT/DISCONNECT, a mismatch here is **not** answered at all - the whole packet is silently dropped, since it means the peer's view of the connection is already stale.
@@ -336,6 +337,8 @@ How the acceptor resolves a `CREATE` against its local state for that stream num
   and either succeeds once the slot frees or gives up after `SCU_UDP_CREATE_RETRY_PERIOD`.
   The receiver never blocks waiting for the slot.
 - **Live stream, different QoS** -> the local stream is panicked, reply `REJECT_SIMILAR_EXISTED`.
+- **No live stream, but `SCU_UDP_ACCEPT_QUEUE_SIZE` accepted streams wait for the application** -> dropped
+  silently as well: a retry succeeds once there is room, the initiator gives up after `SCU_UDP_CREATE_RETRY_PERIOD`.
 - **Live stream, same QoS, same epoch** -> reply `ALREADY_EXISTS` (idempotent retry).
 - **Live stream, same QoS, different epoch** -> a **new incarnation**:
   - if the local stream was created by the peer, the local copy is stale: it is panicked and
@@ -482,5 +485,6 @@ On the receive side:
 | `SCU_UDP_CREATE_RETRY_PERIOD` | 5 s | Stream creation give-up timeout (CREATE retried every heartbeat until this elapses) |
 | `SCU_UDP_UNRELIABLE_DATA_EXPIRY_NS` | 500 ms | Expiry for incomplete unreliable fragments |
 | `SCU_UDP_QOS_DEPTH_SAFETY_BUFFER` | 4096 | Extra history slots beyond QoS depth |
+| `SCU_UDP_ACCEPT_QUEUE_SIZE` | 1024 | Accepted connections per ScorpioUdp, and accepted streams per connection, that can wait for the application |
 | `SCU_UDP_RESEND_INTERVAL` | 150 ms (3 heartbeats) | Minimum time between retransmissions of the same packet |
 | `SCU_UDP_TAIL_RESEND_BUDGET` | 64 | Maximum tail retransmissions per heartbeat per stream |

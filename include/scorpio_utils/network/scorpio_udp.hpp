@@ -66,6 +66,12 @@
 #ifndef SCU_UDP_STUCK_RESEND_TRACK_LIMIT
 #define SCU_UDP_STUCK_RESEND_TRACK_LIMIT (4096)
 #endif
+// How many accepted connections (per ScorpioUdp) and accepted streams (per connection) can wait for the application to
+// take them. While the queue is full the peer gets no answer, its request is repeated every heartbeat and succeeds once
+// there is room.
+#ifndef SCU_UDP_ACCEPT_QUEUE_SIZE
+#define SCU_UDP_ACCEPT_QUEUE_SIZE (1024)
+#endif
 
 namespace scorpio_utils::network {
 struct UdpData {
@@ -216,6 +222,13 @@ enum class StreamSendError : uint8_t {
   SEND_FAILED,
 };
 
+/// What became of a packet a library thread handed to the queue of the sender thread (internal)
+enum class SendQueueResult : uint8_t {
+  QUEUED,
+  QUEUE_FULL,
+  CLOSED,
+};
+
 class ScorpioUdpStream : public std::enable_shared_from_this<ScorpioUdpStream> {
 public:
   enum class State : uint8_t {
@@ -281,6 +294,10 @@ private:
     int64_t last_send_time;
   };
   std::vector<std::optional<SentPacket>> _sent_history;
+  // The connection, for everything this class does with it
+  ScorpioUdpConnection* const _parent_raw{ nullptr };
+  // Keeps the connection alive for the application. Empty while the stream waits in the queue of accepted streams: that
+  // queue belongs to the connection, which would keep itself alive through it. Set by ScorpioUdpConnection::hand_out().
   std::shared_ptr<ScorpioUdpConnection> _parent;
   std::atomic<size_t> _sequence_number;
   std::atomic<size_t> _least_non_delivered_seq_number;
@@ -451,6 +468,11 @@ private:
   std::atomic<size_t> _sequence_number;
   std::atomic<bool> _panic;
   std::atomic<State> _state;
+  // The ScorpioUdp, for everything this class does with it
+  ScorpioUdp* const _parent_raw{ nullptr };
+  // Keeps the ScorpioUdp alive for the application. Empty while the connection waits in the queue of accepted
+  // connections: that queue belongs to the ScorpioUdp, which would keep itself alive through it. Set by
+  // ScorpioUdp::hand_out(). Until then ~ScorpioUdp ends the thread of this connection before it is gone itself.
   std::shared_ptr<ScorpioUdp> _parent;
   std::string _panic_message;
   std::atomic<bool> _auto_accept_stream;
@@ -475,10 +497,12 @@ private:
 
   uint16_t _next_stream_to_heartbeat;
   std::mutex _close_mutex;
-  threading::Channel<std::shared_ptr<ScorpioUdpStream>, 1024> _new_streams;
   // Unbounded: memory follows the backlog and the receiving thread never blocks on a busy connection
   threading::Channel<std::pair<MessageHeader, UdpData>, 0> _incoming_packets;
-  threading::Channel<std::shared_ptr<ScorpioUdpStream>, 1024> _awaiting_streams;
+  // Streams create_stream() made that the processing thread has to announce to the peer. Weak: the streams belong to
+  // the application, one it dropped meanwhile is not created at all. Unbounded: without an answer from the peer
+  // nothing empties the queue, and create_stream() must not block on it.
+  threading::Channel<std::weak_ptr<ScorpioUdpStream>, 0> _awaiting_streams;
   constexpr static size_t max_streams_count = std::numeric_limits<StreamNumber>::max() + 1;
   // The fact that there is a second level of stream mask makes stream removal impossible
   // to do without mutual exclusivity
@@ -494,6 +518,9 @@ private:
   // Written by app threads (create_stream) and the connection thread
   // (CREATE handler), read by the heartbeat handler - hence atomic.
   std::array<std::atomic<StreamEpoch>, max_streams_count> _streams_epoch;
+  // Accepted streams nobody took yet. Declared after everything a stream uses of its connection when it is destroyed
+  // (the masks, _stream_exists), because the ones still in here are destroyed together with the connection.
+  threading::Channel<std::shared_ptr<ScorpioUdpStream>, SCU_UDP_ACCEPT_QUEUE_SIZE> _new_streams;
   std::thread _processing_thread;
   bool connected();
   std::shared_ptr<ScorpioUdpStream> get_stream(StreamNumber);
@@ -521,19 +548,28 @@ private:
     Code code, const std::vector<uint8_t>& data, std::optional<StreamNumber> stream_number = std::nullopt,
     std::optional<std::reference_wrapper<std::atomic<size_t>>> sequence_number = std::nullopt);
   bool send(std::vector<uint8_t>&& packet);
+  // ScorpioUdp::send_unless_stuck() to the peer of this connection
+  SendQueueResult send_unless_stuck(std::vector<uint8_t>&& packet);
   void send_or_panic(
     Code code, const std::vector<uint8_t>& data,
     std::string&& message = "Failed to send message in send");
 
   bool close(bool send_disconnect_packet);
 
-public:
-  SCU_ALWAYS_INLINE bool SCU_EAGER_SELECT_IS_READY() noexcept {
-    return _awaiting_streams.SCU_EAGER_SELECT_IS_READY();
+  // Makes a stream from _new_streams the application's: from now on it keeps this connection alive
+  SCU_ALWAYS_INLINE std::shared_ptr<ScorpioUdpStream> hand_out(std::shared_ptr<ScorpioUdpStream> stream) {
+    stream->_parent = shared_from_this();
+    return stream;
   }
 
-  SCU_ALWAYS_INLINE decltype(auto) SCU_EAGER_SELECT_GET_VALUE() noexcept {
-    return _awaiting_streams.SCU_EAGER_SELECT_GET_VALUE();
+public:
+  /// Throws ClosedChannelException once the connection is closed, like get_accepted_stream()
+  SCU_ALWAYS_INLINE bool SCU_EAGER_SELECT_IS_READY() {
+    return _new_streams.SCU_EAGER_SELECT_IS_READY();
+  }
+
+  SCU_ALWAYS_INLINE std::shared_ptr<ScorpioUdpStream> SCU_EAGER_SELECT_GET_VALUE() noexcept {
+    return hand_out(_new_streams.SCU_EAGER_SELECT_GET_VALUE());
   }
 
   SCU_ALWAYS_INLINE ~ScorpioUdpConnection() {
@@ -550,9 +586,18 @@ public:
     StreamNumber stream_id,
     ScorpioUdpStream::StreamQoS qos);
 
+  /// The next stream the peer created. A stream that is never taken is closed together with this connection.
   template<bool Wait = false>
   SCU_ALWAYS_INLINE auto get_accepted_stream() {
-    return _new_streams.receive<Wait>();
+    auto stream = _new_streams.receive<Wait>();
+    if constexpr (Wait) {
+      return hand_out(std::move(stream));
+    } else {
+      if (stream) {
+        stream = hand_out(std::move(*stream));
+      }
+      return stream;
+    }
   }
   SCU_ALWAYS_INLINE auto available_accepted_streams() const noexcept {
     return _new_streams.available();
@@ -670,7 +715,8 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
   // by the socket processing thread.
   std::unordered_map<std::pair<Ipv4, Port>, int64_t> _unknown_connection_reply_times;
   std::mutex _panic_mutex;
-  std::unique_ptr<threading::Channel<std::shared_ptr<ScorpioUdpConnection>>> _new_connections;
+  std::unique_ptr<threading::Channel<std::shared_ptr<ScorpioUdpConnection>,
+    SCU_UDP_ACCEPT_QUEUE_SIZE>> _new_connections;
   threading::Channel<UdpData, 1024 * 16> _sender_channel;
   // Control packets (everything except STREAM_DATA) bypass the bulk-data queue and
   // are always drained first by the sender thread. Under saturation this keeps
@@ -682,8 +728,19 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
   std::atomic<bool> _started{ false };
   // Filled by start(), joined by the destructor and by nothing else: a thread that waits for the others can deadlock
   std::vector<std::thread> _threads;
+  // Set by the destructor: the sender thread ends once its control queue is empty, and reports that it has ended
+  std::atomic<bool> _finish_sending{ false };
+  std::atomic<bool> _sending_finished{ false };
+  // Waits, not for long, until the control packets queued so far are sent. stop() drops what is still in the queues,
+  // and without the DISCONNECT of a connection closed just before, its peer waits for the timeout. For the destructor.
+  void send_last_packets();
   // Puts this object into the panic state and stops it. Any thread may call it.
   void fail(std::string&& message);
+  // Queues a packet for the sender thread without waiting for room. When the queue is full, `packet` is left as it was.
+  SendQueueResult try_send(Ipv4 remote_ip, Port remote_port, std::vector<uint8_t>& packet);
+  // Like try_send(), but waits for room as long as the link takes packets. The library threads must not wait longer:
+  // they hold references, so waiting for a stuck link would keep everything alive after the application dropped it.
+  SendQueueResult send_unless_stuck(Ipv4 remote_ip, Port remote_port, std::vector<uint8_t>&& packet);
   // fail(), then ends the calling thread with an exception. Only for the threads above, nobody else catches it.
   void panic(std::string&& message);
   bool send(
@@ -693,6 +750,9 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
     Ipv4 remote_ip,
     Port remote_port,
     const std::vector<uint8_t>& data);
+  // Stream data waits for room in the queue, which slows down an application that sends more than the link takes.
+  // Control packets never wait: one that finds its queue full is lost, like a datagram on the way.
+  // Returns false when this ScorpioUdp is stopped.
   bool send(
     Ipv4 remote_ip,
     Port remote_port,
@@ -722,6 +782,12 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
   void pull_awaiting_connections(std::weak_ptr<ScorpioUdpConnection> connection_weak);
   std::shared_ptr<ScorpioUdpConnection> get_connection(Ipv4 remote_ip, Port remote_port);
 
+  // Makes a connection from _new_connections the application's: from now on it keeps this object alive
+  SCU_ALWAYS_INLINE std::shared_ptr<ScorpioUdpConnection> hand_out(std::shared_ptr<ScorpioUdpConnection> connection) {
+    connection->_parent = shared_from_this();
+    return connection;
+  }
+
   [[nodiscard]] SCU_ALWAYS_INLINE auto get_random_number() {
     std::lock_guard lock(_random_engine_mutex);
     return _random_engine();
@@ -734,8 +800,8 @@ public:
     return _new_connections && _new_connections->SCU_EAGER_SELECT_IS_READY();
   }
 
-  SCU_ALWAYS_INLINE decltype(auto) SCU_EAGER_SELECT_GET_VALUE() noexcept {
-    return _new_connections->SCU_EAGER_SELECT_GET_VALUE();
+  SCU_ALWAYS_INLINE std::shared_ptr<ScorpioUdpConnection> SCU_EAGER_SELECT_GET_VALUE() noexcept {
+    return hand_out(_new_connections->SCU_EAGER_SELECT_GET_VALUE());
   }
 
   SCU_ALWAYS_INLINE auto available_new_connections() const noexcept {
@@ -812,9 +878,14 @@ public:
     return _auto_accept_streams.exchange(auto_accept, std::memory_order_relaxed);
   }
 
+  /// The next connection a peer opened. A connection that is never taken is closed together with this ScorpioUdp.
   template<bool Wait = false>
   SCU_ALWAYS_INLINE auto get_accepted_connection() {
-    return _new_connections ? _new_connections->receive<Wait>() : std::nullopt;
+    auto connection = _new_connections ? _new_connections->receive<Wait>() : std::nullopt;
+    if (connection) {
+      connection = hand_out(std::move(*connection));
+    }
+    return connection;
   }
 
   SCU_ALWAYS_INLINE auto is_panic() const noexcept {

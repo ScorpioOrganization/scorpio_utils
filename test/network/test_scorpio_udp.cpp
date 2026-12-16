@@ -181,9 +181,6 @@ TEST(ScorpioUdp, StreamsAreRejectedUntilAccepted) {
   ASSERT_TRUE(stream);
   ASSERT_TRUE(wait_for([&] { return creation_finished(stream); }));
   EXPECT_EQ(stream->state(), ScorpioUdpStream::State::REJECTED);
-  // Take the accepted connection: one left in the server's queue keeps the server alive for good (the queue holds the
-  // connection, the connection holds the server), and its threads would outlive the test
-  EXPECT_TRUE(server->get_accepted_connection().has_value());
 }
 
 // A stream created on a connection that already closed is never activated: no stream is handed out, nothing
@@ -208,9 +205,6 @@ TEST(ScorpioUdp, NoStreamOnAClosedConnection) {
       1, { 0, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED }));
   EXPECT_FALSE(stream);
   EXPECT_FALSE(client_connection->is_stream_slot_occupied(1));
-  // Take the accepted connection: one left in the server's queue keeps the server alive for good (the queue holds the
-  // connection, the connection holds the server), and its threads would outlive the test
-  EXPECT_TRUE(server->get_accepted_connection().has_value());
 }
 
 // Packets the peer acknowledged are released right away, a busy reliable stream must not keep its whole send history

@@ -645,8 +645,9 @@ TEST(Signal, EagerSelectTiming) {
   EXPECT_LT(duration.count(), 10);  // Less than 10ms
 }
 
-// Test eager_select with multiple threads selecting
+// Test eager_select with multiple threads selecting: every signal goes to exactly one of them
 TEST(Signal, EagerSelectMultipleSelectors) {
+  constexpr int SELECTIONS = 10;
   Signal signal1;
   Signal signal2;
 
@@ -654,45 +655,50 @@ TEST(Signal, EagerSelectMultipleSelectors) {
   std::atomic<int> thread2_selections{ 0 };
   std::atomic<bool> stop_test{ false };
 
+  // Each thread takes its share and ends, so the other one gets the rest no matter how the two are scheduled
   SCU_JTHREAD([&]() {
-      while (!stop_test.load()) {
+      while (thread1_selections.load() < SELECTIONS) {
         eager_select(signal1, signal2);
+        if (stop_test.load()) {
+          return;
+        }
         thread1_selections.fetch_add(1);
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
       }
     });
 
   SCU_JTHREAD([&]() {
-      while (!stop_test.load()) {
+      while (thread2_selections.load() < SELECTIONS) {
         eager_select(signal1, signal2);
+        if (stop_test.load()) {
+          return;
+        }
         thread2_selections.fetch_add(1);
         std::this_thread::sleep_for(std::chrono::milliseconds(3));
       }
     });
 
-  // Producer thread
-  {
-    SCU_JTHREAD([&]() {
-        for (int i = 0; i < 20; ++i) {
-          if (i % 2 == 0) {
-            signal1.notify_one();
-          } else {
-            signal2.notify_one();
-          }
-          std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-      });
+  for (int i = 0; i < SELECTIONS; ++i) {
+    signal1.notify_one();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    signal2.notify_one();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
 
-  // Let it run
-  std::this_thread::sleep_for(std::chrono::milliseconds(150));
-  stop_test = true;
-  signal1.notify_one();
-  signal2.notify_one();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (thread1_selections.load() + thread2_selections.load() < 2 * SELECTIONS &&
+    std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
 
-  // Both threads should have made some selections
-  EXPECT_GT(thread1_selections.load(), 0);
-  EXPECT_GT(thread2_selections.load(), 0);
+  EXPECT_EQ(thread1_selections.load(), SELECTIONS);
+  EXPECT_EQ(thread2_selections.load(), SELECTIONS);
+  EXPECT_EQ(signal1.count(), 0);
+  EXPECT_EQ(signal2.count(), 0);
+
+  // Wakes a thread that still waits, so that a failure does not hang
+  stop_test = true;
+  signal1.notify(2);
 }
 
 // Test eager_select return value type

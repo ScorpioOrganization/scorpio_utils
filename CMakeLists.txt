@@ -245,6 +245,8 @@ if(BUILD_TESTING)
     # Shrink the resend-history safety buffer so buffer-boundary behaviour (out-of-history
     # resend requests, QoS-depth overflow) is reachable in a handful of packets under test.
     -DSCU_UDP_QOS_DEPTH_SAFETY_BUFFER=8
+    # A full queue of accepted connections would take over 1 GB with the normal size
+    -DSCU_UDP_ACCEPT_QUEUE_SIZE=8
   )
   scu_sanitize(network_mock_time)
 
@@ -255,6 +257,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_scorpio_udp_gmock ${GMOCK_MAIN_LIBRARIES} ${GMOCK_LIBRARIES})
   target_compile_options(test_scorpio_udp_gmock PRIVATE -std=gnu++17)
   scu_sanitize_test(test_scorpio_udp_gmock)
+
+  # Accepted connections and streams nobody takes
+  ament_add_gtest(test_scorpio_udp_accept_queue test/network/test_scorpio_udp_accept_queue.cpp)
+  target_link_libraries(test_scorpio_udp_accept_queue network_mock_time ${SANITIZED_SUPPORT_LIBRARIES})
+  scu_sanitize_test(test_scorpio_udp_accept_queue)
 
   # Scripted socket traffic, packet by packet. Takes about 145 s on a laptop with the sanitizers, CI runners are slower
   ament_add_gtest(test_scorpio_udp_framework test/network/test_scorpio_udp_framework.cpp TIMEOUT 400)
