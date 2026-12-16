@@ -41,15 +41,25 @@ public:
   }
 };
 
+/**
+ * A counter of notifications that threads can wait for.
+ *
+ * Everything a thread wrote before `notify()` is visible to the thread that takes the notification, and everything
+ * written before `close()` to the threads that find the signal closed. So a signal can hand over data that is not
+ * atomic itself.
+ */
 class Signal {
   std::atomic<int> _futex;
 
 public:
   SCU_ALWAYS_INLINE bool SCU_EAGER_SELECT_IS_READY() {
     auto current = _futex.load(std::memory_order_relaxed);
+    // Only taking a notification has to be ordered, so polling a signal that is not ready stays relaxed
     while (current > 0 && !_futex.compare_exchange_weak(current, current - 1,
-      std::memory_order_relaxed, std::memory_order_relaxed)) { }
-    SCU_UNLIKELY_THROW_IF(current < 0, SignalException, "Signal is closed");
+      std::memory_order_acquire, std::memory_order_relaxed)) { }
+    // The second load is there for its order: it makes visible what was written before close()
+    SCU_UNLIKELY_THROW_IF(current < 0 && _futex.load(std::memory_order_acquire) < 0, SignalException,
+      "Signal is closed");
     return current > 0;
   }
 

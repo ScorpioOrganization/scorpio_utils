@@ -294,6 +294,51 @@ TEST(Signal, CloseMultipleWaiters) {
   }
 }
 
+// What a thread wrote before notify() or close() belongs to the thread that saw it. The data is not atomic on purpose:
+// ThreadSanitizer reports a race here if Signal does not order it, and an ARM CPU can read the old value. On x86
+// without ThreadSanitizer these tests pass either way.
+TEST(Signal, NotifyHandsOverWhatWasWrittenBefore) {
+  constexpr size_t rounds = 10000;
+  Signal to_worker;
+  Signal to_main;
+  size_t data = 0;
+
+  JThread worker([&]() {
+      for (size_t i = 0; i < rounds; ++i) {
+        to_worker.wait();
+        data *= 2;
+        to_main.notify_one();
+      }
+    });
+  size_t wrong = 0;
+  for (size_t i = 1; i <= rounds; ++i) {
+    data = i;
+    to_worker.notify_one();
+    to_main.wait();
+    wrong += data != 2 * i;
+  }
+  EXPECT_EQ(wrong, 0u);
+}
+
+TEST(Signal, CloseHandsOverWhatWasWrittenBefore) {
+  size_t wrong = 0;
+  for (size_t i = 1; i <= 200; ++i) {
+    Signal signal;
+    size_t data = 0;
+    size_t seen = 0;
+    {
+      JThread waiter([&]() {
+          EXPECT_ANY_THROW(signal.wait());
+          seen = data;
+        });
+      data = i;
+      signal.close();
+    }
+    wrong += seen != i;
+  }
+  EXPECT_EQ(wrong, 0u);
+}
+
 // Test that close() makes future wait() calls return immediately
 TEST(Signal, CloseImmediateReturn) {
   Signal signal;
