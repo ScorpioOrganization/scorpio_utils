@@ -53,7 +53,7 @@ SCU_ALWAYS_INLINE std::string logger_formatter_helper(std::string&& message, Arg
  * is read once and kept until the message is logged. Other pointers are passed on as they are.
  */
 template<typename LoggerPtr>
-SCU_ALWAYS_INLINE decltype(auto) logger_of_message(LoggerPtr&& logger) {
+SCU_ALWAYS_INLINE decltype(auto) logger_of_message(LoggerPtr && logger) {
   if constexpr (std::is_same_v<std::decay_t<LoggerPtr>, threading::AtomicSharedPtr<Logger>>) {
     return logger.load();
   } else {
