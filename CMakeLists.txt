@@ -65,6 +65,7 @@ add_library(string_utils SHARED
 
 add_library(network SHARED
   src/network/ip.cpp
+  src/network/radio_socket.cpp
   src/network/scorpio_udp.cpp
   src/network/serial_framing.cpp
   src/network/udp.cpp
@@ -194,6 +195,7 @@ if(BUILD_TESTING)
     geometry/test_utils.cpp
     gps/test_localization_converter.cpp
     network/test_orderer.cpp
+    network/test_radio_socket.cpp
     network/test_scorpio_udp.cpp
     network/test_scorpio_udp_injection.cpp
     network/test_scorpio_udp_mock.cpp

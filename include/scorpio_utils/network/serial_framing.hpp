@@ -61,6 +61,12 @@ public:
   /// Takes the next byte of the stream. Returns the datagram that ends with it, if there is one.
   std::optional<std::vector<uint8_t>> push(uint8_t byte);
 
+  /// Forgets the unfinished frame, for a link that starts anew
+  void reset() noexcept {
+    _frame.clear();
+    _skipping = false;
+  }
+
   /// Frames dropped so far, also what is not a frame at all
   uint64_t corrupted() const noexcept {
     return _corrupted;
