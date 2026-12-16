@@ -1,5 +1,7 @@
 #include "scorpio_utils/network/scorpio_udp.hpp"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -33,6 +35,7 @@ using scorpio_utils::network::MessageHeader;
 using scorpio_utils::network::Port;
 using scorpio_utils::network::ScorpioUdp;
 using scorpio_utils::network::ScorpioUdpConnection;
+using scorpio_utils::network::ScorpioUdpSettings;
 using scorpio_utils::network::ScorpioUdpStream;
 using scorpio_utils::network::SendQueueResult;
 using scorpio_utils::network::SeqNumber;
@@ -53,11 +56,12 @@ struct PanicException : public std::exception { };
 
 // Packets a message of data_size bytes is split into: at least one, an empty message is one packet without payload
 // (and takes one sequence number like any other packet)
-SCU_HOT SCU_CONST_FUNC constexpr size_t packets_count(size_t data_size, size_t header_without_frames_left) {
+SCU_HOT SCU_CONST_FUNC constexpr size_t packets_count(
+  size_t data_size, size_t header_without_frames_left, size_t max_packet_size) {
   size_t packets = 1;
-  if (data_size > (SCU_UDP_MAX_PACKET_SIZE - header_without_frames_left)) {
-    data_size -= (SCU_UDP_MAX_PACKET_SIZE - header_without_frames_left);
-    auto packet_size = (SCU_UDP_MAX_PACKET_SIZE - header_without_frames_left - sizeof(FramesLeft));
+  if (data_size > (max_packet_size - header_without_frames_left)) {
+    data_size -= (max_packet_size - header_without_frames_left);
+    auto packet_size = (max_packet_size - header_without_frames_left - sizeof(FramesLeft));
     packets += data_size / packet_size;
     packets += SCU_AS(size_t, (data_size % packet_size) != 0);
   }
@@ -73,10 +77,11 @@ SCU_CONST_FUNC constexpr size_t calculate_header_without_frames_left_size(Code c
 constexpr size_t MAX_MESSAGE_PACKETS = 65537;
 
 // Packets generate_packets() emits for a message of data_size bytes
-SCU_CONST_FUNC constexpr size_t message_packets_count(Code code, size_t data_size, bool with_epoch) {
+SCU_CONST_FUNC constexpr size_t message_packets_count(
+  Code code, size_t data_size, bool with_epoch, size_t max_packet_size) {
   const auto header_without_frames_left = calculate_header_without_frames_left_size(code) +
     (with_epoch ? sizeof(StreamEpoch) : 0);
-  return packets_count(data_size, header_without_frames_left);
+  return packets_count(data_size, header_without_frames_left, max_packet_size);
 }
 
 SCU_HOT SCU_PURE static scorpio_utils::Expected<MessageHeader, std::string> parse_header(
@@ -336,12 +341,54 @@ bool ScorpioUdp::stop() {
   return true;
 }
 
+static std::string packet_size_error(size_t max_packet_size, size_t max_datagram_size) {
+  return fmt::format("max_packet_size is {} bytes, but the socket carries at most {}", max_packet_size,
+    max_datagram_size);
+}
+
+Expected<Success, std::string> ScorpioUdp::set_settings(const ScorpioUdpSettings& settings) {
+  if (_started.load(std::memory_order_relaxed)) {
+    return Unexpected("The settings cannot change after start()"s);
+  }
+  const std::pair<const char*, int64_t> times[]{
+    { "heartbeat_period", settings.heartbeat_period },
+    { "resend_interval", settings.resend_interval },
+    { "timeout", settings.timeout },
+    { "create_retry_period", settings.create_retry_period },
+  };
+  for (const auto& [name, value] : times) {
+    if (value <= 0) {
+      return Unexpected(fmt::format("{} has to be positive, got {} ns", name, value));
+    }
+  }
+  if (settings.heartbeat_period > settings.timeout / 4) {
+    return Unexpected(fmt::format(
+      "heartbeat_period ({} ns) is more than a quarter of timeout ({} ns), so a few lost heartbeats would end a "
+      "connection",
+      settings.heartbeat_period, settings.timeout));
+  }
+  if (settings.max_packet_size < SCU_UDP_MIN_PACKET_SIZE || settings.max_packet_size > SCU_UDP_MAX_PACKET_SIZE) {
+    return Unexpected(fmt::format("max_packet_size has to be {} to {} bytes, got {}",
+      SCU_UDP_MIN_PACKET_SIZE, SCU_UDP_MAX_PACKET_SIZE, settings.max_packet_size));
+  }
+  if (settings.max_packet_size > _socket->max_datagram_size()) {
+    return Unexpected(packet_size_error(settings.max_packet_size, _socket->max_datagram_size()));
+  }
+  _settings = settings;
+  return Success::instance();
+}
+
 bool ScorpioUdp::start() {
   if (SCU_UNLIKELY(_started.exchange(true, std::memory_order_relaxed))) {
     return false;
   }
   _stop.store(false, std::memory_order_relaxed);
   SCU_LOG_INFO(_logger, "ScorpioUdp starting");
+  if (SCU_UNLIKELY(_settings.max_packet_size > _socket->max_datagram_size())) {
+    // The application did not call set_settings(), the default does not fit every socket
+    fail(packet_size_error(_settings.max_packet_size, _socket->max_datagram_size()));
+    return false;
+  }
   auto opened = _socket->open();
   if (SCU_UNLIKELY(opened.is_err())) {
     // Not panic(): this is the thread of the application, where nothing catches what panic() throws
@@ -458,9 +505,9 @@ void ScorpioUdp::sender_thread() {
       }
       sleep = busy_sleep;
       auto& msg = *msg_opt;
-      SCU_ASSERT(msg.data.size() <= SCU_UDP_MAX_PACKET_SIZE,
+      SCU_ASSERT(msg.data.size() <= _settings.max_packet_size,
         "UDP message size is too large (" << msg.data.size()
-                                          << " bytes), max is " << SCU_UDP_MAX_PACKET_SIZE << " bytes");
+                                          << " bytes), max is " << _settings.max_packet_size << " bytes");
       if (SCU_UNLIKELY(!_socket->is_open())) {
         panic("Socket is not open");
       }
@@ -693,7 +740,7 @@ void ScorpioUdp::handle_disconnect_packet(const MessageHeader& header, const Udp
         // The peer answered one of our packets (typically a heartbeat) with "I have
         // no such connection": it restarted or dropped its state. Fail the local
         // connection right away so the layer above can rebuild it, instead of
-        // sending into the void until the 5 s timeout fires. The connection id
+        // sending into the void until the timeout fires. The connection id
         // check makes stale replies to a previous incarnation harmless.
         if (auto connection_opt = get_connection(udp_data.ip, udp_data.port);
           connection_opt != nullptr && connection_opt->connection_id() == connection_id &&
@@ -775,12 +822,12 @@ void ScorpioUdp::reply_unknown_connection_heartbeat(const MessageHeader& header,
   const auto address = std::make_pair(udp_data.ip, udp_data.port);
   const auto reply_time_iter = _unknown_connection_reply_times.find(address);
   if (reply_time_iter != _unknown_connection_reply_times.end() &&
-    now - reply_time_iter->second < SCU_UDP_HEARTBEAT_PERIOD) {
+    now - reply_time_iter->second < _settings.heartbeat_period) {
     return;
   }
   if (_unknown_connection_reply_times.size() > 1024) {
     for (auto it = _unknown_connection_reply_times.begin(); it != _unknown_connection_reply_times.end(); ) {
-      if (now - it->second >= 10 * SCU_UDP_HEARTBEAT_PERIOD) {
+      if (now - it->second >= 10 * _settings.heartbeat_period) {
         it = _unknown_connection_reply_times.erase(it);
       } else {
         ++it;
@@ -863,11 +910,12 @@ SCU_HOT std::optional<std::pair<size_t, std::vector<std::vector<uint8_t>>>> gene
   std::atomic<size_t>& sequence_number,
   scorpio_utils::network::Code code,
   const std::vector<uint8_t>& data,
-  const std::optional<StreamEpoch> stream_epoch) {
+  const std::optional<StreamEpoch> stream_epoch,
+  const size_t max_packet_size) {
   using scorpio_utils::network::host_to_network;
   const auto header_without_frames_left_size = calculate_header_without_frames_left_size(code) +
     (sizeof(StreamEpoch) * SCU_AS(size_t, stream_epoch.has_value()));
-  const auto packets_to_send = packets_count(data.size(), header_without_frames_left_size);
+  const auto packets_to_send = packets_count(data.size(), header_without_frames_left_size, max_packet_size);
   if (SCU_UNLIKELY(packets_to_send > MAX_MESSAGE_PACKETS)) {
     return std::nullopt;
   }
@@ -897,13 +945,15 @@ SCU_HOT std::optional<std::pair<size_t, std::vector<std::vector<uint8_t>>>> gene
           "Failed to convert sequence number to network format");
       }
     };
-  const auto packet_size_without_frames_left = SCU_UDP_MAX_PACKET_SIZE - header_without_frames_left_size;
+  const auto packet_size_without_frames_left = max_packet_size - header_without_frames_left_size;
   const auto packet_size_with_frames_left = packet_size_without_frames_left - sizeof(FramesLeft);
   size_t current = 0;
   while (data.size() - current > packet_size_without_frames_left) {
-    packets.back().resize(SCU_UDP_MAX_PACKET_SIZE);
+    packets.back().resize(max_packet_size);
     generate_header();
-    size_t frames_left = (data.size() - current - packet_size_without_frames_left) / packet_size_with_frames_left;
+    // Packets after the next one. Minus 1, so a message that fills its packets to the last byte does not announce one
+    // too many.
+    size_t frames_left = (data.size() - current - packet_size_without_frames_left - 1) / packet_size_with_frames_left;
     if (!host_to_network(static_cast<decltype(MessageHeader::frames_left)::value_type>(frames_left), packets.back(),
       packet_pos)) {
       // panic("Failed to convert frames left to network format");
@@ -941,7 +991,8 @@ bool ScorpioUdp::send(
   Port remote_port,
   const std::vector<uint8_t>& data
 ) {
-  auto packets = generate_packets(stream_number, sequence_number, code, data, std::nullopt);
+  auto packets = generate_packets(stream_number, sequence_number, code, data, std::nullopt,
+      _settings.max_packet_size);
   if (SCU_UNLIKELY(!packets.has_value())) {
     return false;
   }
@@ -983,6 +1034,10 @@ std::shared_ptr<ScorpioUdpConnection> ScorpioUdp::connect(
 }
 
 // ========================= ScorpioUdpConnection implementation =======================
+
+const ScorpioUdpSettings& ScorpioUdpConnection::settings() const noexcept {
+  return _parent_raw->_settings;
+}
 
 ScorpioUdpConnection::ScorpioUdpConnection(
   Ipv4 remote_ip, Port remote_port, ConnectionId connection_id, bool is_dialer,
@@ -1584,8 +1639,9 @@ void ScorpioUdpConnection::process_packets(
 void ScorpioUdpConnection::send_heartbeat() {
   const auto time_since_last_packet = _time_provider->get_time() -
     _last_received_packet_time.load(std::memory_order_relaxed);
-  if (SCU_UNLIKELY(time_since_last_packet > SCU_UDP_TIMEOUT)) {
-    panic("No packets received for 5 seconds");
+  const auto connection_timeout = settings().timeout;
+  if (SCU_UNLIKELY(time_since_last_packet > connection_timeout)) {
+    panic(fmt::format("No packets received for {:g} seconds", SCU_AS(double, connection_timeout) / 1e9));
   }
   for (size_t l2 = 0; l2 < _streams_mask_level_2.size(); ++l2) {
     if (!_streams_mask_level_2[l2]) {
@@ -1605,7 +1661,7 @@ void ScorpioUdpConnection::send_heartbeat() {
     }
   }
   std::vector<uint8_t> heartbeat_data;
-  constexpr size_t packet_size = SCU_UDP_MAX_PACKET_SIZE - calculate_header_without_frames_left_size(Code::HEARTBEAT);
+  const size_t packet_size = settings().max_packet_size - calculate_header_without_frames_left_size(Code::HEARTBEAT);
   heartbeat_data.reserve(packet_size);
   // Every heartbeat leads with the connection id so the peer can drop heartbeats
   // meant for a stale connection incarnation (mirrors CONNECT/CREATE_STREAM/...).
@@ -1715,7 +1771,9 @@ void ScorpioUdpConnection::processing_thread() {
     if (SCU_UNLIKELY((self = self_weak.lock()) == nullptr || _stop.load(std::memory_order_relaxed))) {
       return;
     }
-    std::this_thread::sleep_for(std::chrono::nanoseconds(SCU_UDP_HEARTBEAT_PERIOD));
+    // A copy: once 'self' is released below, this object can be gone
+    const auto heartbeat_period = settings().heartbeat_period;
+    std::this_thread::sleep_for(std::chrono::nanoseconds(heartbeat_period));
     {
       std::vector<uint8_t> connect_data;
       connect_data.resize(sizeof(Code::ConnectSubCommands) + sizeof(ConnectionId));
@@ -1728,7 +1786,7 @@ void ScorpioUdpConnection::processing_thread() {
         _state.load(std::memory_order_relaxed) == State::CONNECTING) {
         send_or_panic(Code::CONNECT, connect_data);
         self.reset();
-        std::this_thread::sleep_for(std::chrono::nanoseconds(SCU_UDP_HEARTBEAT_PERIOD));
+        std::this_thread::sleep_for(std::chrono::nanoseconds(heartbeat_period));
       }
     }
     if (SCU_UNLIKELY((self = self_weak.lock()) == nullptr || _stop.load(std::memory_order_relaxed))) {
@@ -1742,7 +1800,7 @@ void ScorpioUdpConnection::processing_thread() {
         _remote_ip.str(), _remote_port, magic_enum::enum_name(_state.load(std::memory_order_relaxed)));
       return;
     }
-    threading::EagerSelectTimeout timeout(SCU_UDP_HEARTBEAT_PERIOD, _time_provider);
+    threading::EagerSelectTimeout timeout(heartbeat_period, _time_provider);
     self.reset();
     timeout.start();
     while (SCU_LIKELY((self = self_weak.lock()) && !_stop.load(std::memory_order_relaxed))) {
@@ -1854,7 +1912,8 @@ auto ScorpioUdpConnection::generate_packets(
         sequence_number ? sequence_number->get() : _sequence_number,
         code,
         data,
-        stream_epoch);
+        stream_epoch,
+        settings().max_packet_size);
 }
 
 bool ScorpioUdpConnection::send(
@@ -2102,7 +2161,8 @@ SCU_HOT Expected<Success, StreamSendError> ScorpioUdpStream::send(Code code, con
   }
   const bool reliable = _stream_qos.is_reliable();
   const bool with_epoch = reliable && code == Code::STREAM_DATA;
-  const auto packets_needed = message_packets_count(code, data.size(), with_epoch);
+  const auto packets_needed = message_packets_count(code, data.size(), with_epoch,
+      _parent_raw->settings().max_packet_size);
   if (SCU_UNLIKELY(packets_needed > MAX_MESSAGE_PACKETS || (reliable && packets_needed > _sent_history.size()))) {
     // Returned, not logged above DEBUG: the caller decides what a dropped message means
     SCU_LOG_DEBUG(_logger, "Message of {} bytes ({} packets) is too large for stream {} (history of {} packets)",
@@ -2231,9 +2291,10 @@ bool ScorpioUdpStream::send_close_packet() {
 void ScorpioUdpStream::update() {
   switch (state()) {
     case State::CREATING: {
-        if (_parent_raw->_time_provider->get_time() - _creation_time > SCU_UDP_CREATE_RETRY_PERIOD) {
+        if (_parent_raw->_time_provider->get_time() - _creation_time >
+          _parent_raw->settings().create_retry_period) {
           SCU_LOG_ERROR(_logger, "Stream creation failed after {} ms",
-                        SCU_UDP_CREATE_RETRY_PERIOD / 1'000'000);
+                        _parent_raw->settings().create_retry_period / 1'000'000);
           _state.store(State::ERROR, std::memory_order_relaxed);
           break;
         }
@@ -2242,7 +2303,7 @@ void ScorpioUdpStream::update() {
     case State::CREATED: {
         if (_stream_qos.is_reliable()) {
           if (sat_sub(_parent_raw->_time_provider->get_time(), _last_heartbeat_time.load(std::memory_order_relaxed)) >
-            SCU_UDP_TIMEOUT) {
+            _parent_raw->settings().timeout) {
             SCU_LOG_ERROR(_logger, "Stream {} heartbeat timeout", _stream_number);
             _state.store(State::ERROR, std::memory_order_relaxed);
           }
@@ -2252,7 +2313,7 @@ void ScorpioUdpStream::update() {
       } break;
     case State::CLOSING: {
         if (sat_sub(_parent_raw->_time_provider->get_time(), _closing_since.load(std::memory_order_relaxed)) >
-          SCU_UDP_TIMEOUT) {
+          _parent_raw->settings().timeout) {
           // The peer never answered the close. Fail the stream instead of retrying
           // forever - a live stream object pins its stream number, which would make
           // that number unusable for any future stream.
@@ -2439,7 +2500,8 @@ bool ScorpioUdpStream::is_send_buffer_full(size_t bytes) const noexcept {
   if (!_stream_qos.is_reliable()) {
     return false;
   }
-  const auto packets_needed = message_packets_count(Code::STREAM_DATA, bytes, true);
+  const auto packets_needed = message_packets_count(Code::STREAM_DATA, bytes, true,
+      _parent_raw->settings().max_packet_size);
   if (packets_needed > MAX_MESSAGE_PACKETS || packets_needed > _sent_history.size()) {
     // send() rejects it as MESSAGE_TOO_LARGE, waiting would not help
     return false;
@@ -2470,24 +2532,25 @@ size_t ScorpioUdpStream::get_packet_number(const SeqNumber v) noexcept {
 }
 
 bool ScorpioUdpStream::append_heartbeat_data(std::vector<uint8_t>& heartbeat_data) const {
-  constexpr size_t packet_size = SCU_UDP_MAX_PACKET_SIZE - calculate_header_without_frames_left_size(Code::HEARTBEAT);
-  // The connection id sits at the front of every heartbeat, so a single stream
-  // block must fit in what remains after it (keeps the forced first block <= 512).
-  constexpr size_t stream_region = packet_size - sizeof(ConnectionId);
   constexpr size_t prefix_size = sizeof(StreamNumber) + sizeof(StreamEpoch) + 1;
-  static_assert(stream_region >= prefix_size + sizeof(SeqNumber),
-    "Packet size is too small to fit any heartbeat data");
-  constexpr size_t max_required_size = prefix_size + ((stream_region - prefix_size - sizeof(SeqNumber)) & ~1ul) +
-    sizeof(SeqNumber);
-  static_assert(max_required_size >= prefix_size + sizeof(SeqNumber),
-    "Max required size is too small to fit any heartbeat data");
+  constexpr size_t range_size = 2 * sizeof(SeqNumber);
+  static_assert(SCU_UDP_MIN_PACKET_SIZE >= calculate_header_without_frames_left_size(Code::HEARTBEAT) +
+    sizeof(ConnectionId) + prefix_size + sizeof(SeqNumber), "Packet size is too small to fit any heartbeat data");
+  const size_t packet_size = _parent_raw->settings().max_packet_size -
+    calculate_header_without_frames_left_size(Code::HEARTBEAT);
+  // The connection id sits at the front of every heartbeat, so a single stream
+  // block must fit in what remains after it (the first block is always appended).
+  const size_t stream_region = packet_size - sizeof(ConnectionId);
+  // Whole ranges only: the peer would read anything after the last one as another block
+  const size_t max_required_size = prefix_size + sizeof(SeqNumber) +
+    (stream_region - prefix_size - sizeof(SeqNumber)) / range_size * range_size;
 
   if (!_stream_qos.is_reliable()) {
     return true;
   }
   const auto contained = _orderer.get_contained();
   const auto required_size = std::min(
-    prefix_size + contained.size() * 2 * sizeof(SeqNumber) - sizeof(SeqNumber), max_required_size);
+    prefix_size + contained.size() * range_size - sizeof(SeqNumber), max_required_size);
   // heartbeat_data always leads with the connection id, so "no stream blocks yet"
   // is size == sizeof(ConnectionId), not empty. The first block is force-appended.
   if (heartbeat_data.size() > sizeof(ConnectionId) && heartbeat_data.size() + required_size > packet_size) {
@@ -2501,7 +2564,7 @@ bool ScorpioUdpStream::append_heartbeat_data(std::vector<uint8_t>& heartbeat_dat
   SCU_DO_AND_ASSERT(host_to_network<StreamEpoch>(_stream_epoch, heartbeat_data, pos),
     "Failed to convert stream epoch to network format");
   const auto contained_count =
-    std::min(contained.size() - 1, (max_required_size - prefix_size - sizeof(SeqNumber)) / (2 * sizeof(SeqNumber)));
+    std::min(contained.size() - 1, (max_required_size - prefix_size - sizeof(SeqNumber)) / range_size);
   heartbeat_data[pos++] = AS_BYTE(contained_count);
   SCU_DO_AND_ASSERT(host_to_network(SCU_AS(SeqNumber, contained[0].second), heartbeat_data, pos),
     "Failed to convert sequence number to network format");
@@ -2597,7 +2660,7 @@ void ScorpioUdpStream::handle_heartbeat_data(const std::vector<uint8_t>& data, s
         _out_of_history_drop_count.fetch_add(1, std::memory_order_relaxed);
         return ResendResult::OUT_OF_HISTORY;
       }
-      if (now - packet->last_send_time < SCU_UDP_RESEND_INTERVAL) {
+      if (now - packet->last_send_time < _parent_raw->settings().resend_interval) {
         // Recently (re)sent - most likely still in flight. Resending on every
         // heartbeat would turn one loss into a retransmission storm.
         return ResendResult::SKIPPED;
@@ -2704,18 +2767,19 @@ void ScorpioUdpStream::handle_heartbeat_data(const std::vector<uint8_t>& data, s
   // Self-heal: an unrecoverable resend request (packet gone from history) can loop
   // forever on a reliable-ordered stream. Distinct new holes are expected and fine; only
   // panic if the SAME seq is still being requested and still out of history after
-  // SCU_UDP_TIMEOUT.
+  // the timeout.
+  const auto stuck_timeout = _parent_raw->settings().timeout;
   for (auto it = _stuck_resend_since.begin(); it != _stuck_resend_since.end(); ) {
     if (it->first < ack_cursor) {
       // Peer's ack cursor passed this seq - it was delivered, no longer stuck.
       it = _stuck_resend_since.erase(it);
       continue;
     }
-    if (now - it->second >= SCU_UDP_TIMEOUT) {
+    if (now - it->second >= stuck_timeout) {
       SCU_LOG_WARNING(_logger,
                       "Peer has been requesting resend of sequence number {} on stream {} that is out of "
-                      "resend history for over {}s - panicking stream to force recovery",
-        it->first, _stream_number, SCU_UDP_TIMEOUT / 1'000'000'000);
+                      "resend history for over {:g}s - panicking stream to force recovery",
+        it->first, _stream_number, SCU_AS(double, stuck_timeout) / 1e9);
       panic("Peer stuck requesting a packet that is no longer in resend history");
       return;
     }
