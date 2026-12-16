@@ -69,6 +69,10 @@ public:
 
   Expected<UdpMessageInfo, std::string> receive(uint8_t* data, size_t size) override;
 
+  /// Lets `receive()` return with a `byte_count` of 0 when nothing arrives within `timeout` ns (rounded up to
+  /// microseconds). A socket waits forever until this is called, and again once it is opened anew.
+  Expected<Success, std::string> set_receive_timeout(int64_t timeout);
+
   SCU_ALWAYS_INLINE bool is_bound() const noexcept override {
     const auto descriptor = _descriptor.load();
     return descriptor && descriptor->is_bound.load(std::memory_order_relaxed);

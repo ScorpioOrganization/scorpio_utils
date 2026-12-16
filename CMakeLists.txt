@@ -64,6 +64,7 @@ add_library(string_utils SHARED
 )
 
 add_library(network SHARED
+  src/network/ethernet_radio_socket.cpp
   src/network/ip.cpp
   src/network/radio_socket.cpp
   src/network/scorpio_udp.cpp
@@ -195,6 +196,7 @@ if(BUILD_TESTING)
     geometry/test_quaternion.cpp
     geometry/test_utils.cpp
     gps/test_localization_converter.cpp
+    network/test_ethernet_radio_socket.cpp
     network/test_orderer.cpp
     network/test_radio_socket.cpp
     network/test_scorpio_udp.cpp
