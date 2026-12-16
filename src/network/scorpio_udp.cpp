@@ -211,6 +211,7 @@ ScorpioUdp::~ScorpioUdp() {
       connection->close();
     }
   }
+  send_last_packets();
   stop();
   // The only place that joins the threads. The processing thread can hold the last reference and run this itself.
   // Everything it does after that works without the object.
@@ -305,6 +306,19 @@ bool ScorpioUdp::send(
     return false;
   }
   return true;
+}
+
+void ScorpioUdp::send_last_packets() {
+  // Enough for a link that works. One that is stuck would not get the packets to the peer anyway.
+  constexpr auto time_limit = std::chrono::milliseconds(100);
+  if (_stop.load(std::memory_order_relaxed)) {
+    return;
+  }
+  _finish_sending.store(true, std::memory_order_release);
+  const auto deadline = std::chrono::steady_clock::now() + time_limit;
+  while (!_sending_finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+  }
 }
 
 bool ScorpioUdp::stop() {
@@ -423,12 +437,18 @@ void ScorpioUdp::sender_thread() {
   threading::set_current_thread_name("sudp_send");
   constexpr size_t busy_sleep = 10'000;  // 10 us while there is traffic, backing off up to SCU_UDP_IDLE_MAX_SLEEP
   size_t sleep = busy_sleep;
+  SCU_DEFER([this] { _sending_finished.store(true, std::memory_order_release); });
   try {
     while (SCU_LIKELY(!_stop.load(std::memory_order_relaxed))) {
+      // Read before the queue: an empty queue seen after it holds nothing from before send_last_packets()
+      const bool finish = _finish_sending.load(std::memory_order_acquire);
       // Strict priority: control packets (heartbeats, handshakes) always go out
       // before queued bulk data, so saturation cannot cause false timeouts.
       auto msg_opt = _control_sender_channel.receive();
       if (!msg_opt.has_value()) {
+        if (SCU_UNLIKELY(finish)) {
+          break;
+        }
         msg_opt = _sender_channel.receive();
       }
       if (!msg_opt.has_value()) {
@@ -2005,6 +2025,9 @@ ScorpioUdpStream::ScorpioUdpStream(
 
 ScorpioUdpStream::~ScorpioUdpStream() {
   SCU_ASSERT(_parent_raw->_stream_exists[_stream_number], "Stream existence was not claimed properly");
+  // The peer does not know a stream that still waited for its creation, so there is nothing to close there
+  State never_created = State::NEW;
+  _state.compare_exchange_strong(never_created, State::CLOSED, std::memory_order_relaxed, std::memory_order_relaxed);
   close();
   const size_t mask_index = _stream_number >> 6;
   const size_t mask_position_mask = 1UL << (_stream_number & 63);

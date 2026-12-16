@@ -104,6 +104,8 @@ meanwhile. A request that finds the accept queue full stays unanswered and the p
 queue of 8 to test that). Control packets that find their send queue full are dropped, and a retransmission waits for room
 only while the link takes packets (`send_unless_stuck()`). Not waiting at all starves retransmissions when the
 application floods the link. Only `ScorpioUdpStream::send()`, on the thread of the application, waits without a limit.
+`~ScorpioUdp` gives the sender thread up to 100 ms to send the control packets still queued (`send_last_packets()`),
+because `stop()` drops them: a lost DISCONNECT leaves the peer waiting for its 5 s timeout.
 
 ScorpioUdp measures its heartbeats and timeouts on the monotonic clock (its shared `LazyTimeProvider` uses
 `Clock::MONOTONIC`), so a step of the system time cannot fake or delay a timeout; no time goes on the wire.

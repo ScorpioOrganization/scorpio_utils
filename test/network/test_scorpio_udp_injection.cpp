@@ -497,6 +497,50 @@ TEST_F(ScorpioUdpInjection, EagerSelectOnAClosedConnectionThrows) {
     scorpio_utils::threading::ClosedChannelException);
 }
 
+// The DISCONNECT is still queued when the last pointer goes away. Without it the peer waits for its timeout of 5 s.
+TEST_F(ScorpioUdpInjection, PeerLearnsThatEverythingWasDropped) {
+  constexpr int ROUNDS = 20;  // The thread that sends sleeps up to 1 ms, so a single round can work by luck
+  for (int i = 0; i < ROUNDS; ++i) {
+    const auto [client_socket, server_socket] = MemorySocket::create_pair();
+    Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+    ASSERT_NO_FATAL_FAILURE(link.establish());
+    // Closing the stream wakes the thread that sends, let it fall asleep again
+    link.server_stream.reset();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    link.drop_server();
+    ASSERT_TRUE(wait_until([&] { return !link.client_connection->is_alive(); }, std::chrono::seconds(2)))
+      << "Round " << i;
+  }
+}
+
+TEST_F(ScorpioUdpInjection, PeerOfAConnectionNobodyTookLearnsThatItIsGone) {
+  constexpr int ROUNDS = 20;
+  for (int i = 0; i < ROUNDS; ++i) {
+    const auto [client_socket, server_socket] = MemorySocket::create_pair();
+    Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+    ASSERT_NO_FATAL_FAILURE(link.start());
+    ASSERT_TRUE(wait_until([&] { return link.client_connection->state() == ScorpioUdpConnection::State::CONNECTED; }));
+    link.server.reset();
+    ASSERT_TRUE(wait_until([&] { return !link.client_connection->is_alive(); }, std::chrono::seconds(2)))
+      << "Round " << i;
+  }
+}
+
+TEST_F(ScorpioUdpInjection, AStreamDroppedBeforeItsCreationSendsNothing) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+  // The connection sends its heartbeats and may be quick enough to create the stream, but not every time
+  bool silent = false;
+  for (int i = 0; i < 20 && !silent; ++i) {
+    const auto sent = link.client_connection->send_bytes();
+    ASSERT_TRUE(
+      link.client_connection->create_stream(2, { 0, ScorpioUdpStream::StreamQoS::Reliability::UNRELIABLE }));
+    silent = link.client_connection->send_bytes() == sent;
+  }
+  EXPECT_TRUE(silent);
+}
+
 // One thread takes what it can get while the other one lets go of the server, at a different moment every round
 TEST_F(ScorpioUdpInjection, ReleaseWhileTaking) {
   constexpr int ROUNDS = 30;

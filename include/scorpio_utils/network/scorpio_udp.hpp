@@ -728,6 +728,12 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
   std::atomic<bool> _started{ false };
   // Filled by start(), joined by the destructor and by nothing else: a thread that waits for the others can deadlock
   std::vector<std::thread> _threads;
+  // Set by the destructor: the sender thread ends once its control queue is empty, and reports that it has ended
+  std::atomic<bool> _finish_sending{ false };
+  std::atomic<bool> _sending_finished{ false };
+  // Waits, not for long, until the control packets queued so far are sent. stop() drops what is still in the queues,
+  // and without the DISCONNECT of a connection closed just before, its peer waits for the timeout. For the destructor.
+  void send_last_packets();
   // Puts this object into the panic state and stops it. Any thread may call it.
   void fail(std::string&& message);
   // Queues a packet for the sender thread without waiting for room. When the queue is full, `packet` is left as it was.
