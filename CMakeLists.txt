@@ -198,6 +198,7 @@ if(BUILD_TESTING)
     gps/test_localization_converter.cpp
     network/test_ethernet_radio_socket.cpp
     network/test_orderer.cpp
+    network/test_radio_link.cpp
     network/test_radio_socket.cpp
     network/test_scorpio_udp.cpp
     network/test_scorpio_udp_injection.cpp
@@ -260,6 +261,9 @@ if(BUILD_TESTING)
     ament_target_dependencies(${TEST_NAME} rclcpp std_msgs)
     scu_sanitize_test(${TEST_NAME})
   endforeach()
+
+  # A link as slow as a radio takes its time (~40s)
+  set_tests_properties(test_radio_link PROPERTIES TIMEOUT 180)
 
   # Real-socket integration suite runs 6 sleep-dominated cases sequentially (~60s),
   # right on the ament_add_gtest 60s default. Give it a generous budget.
