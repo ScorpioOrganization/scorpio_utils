@@ -68,6 +68,7 @@ add_library(network SHARED
   src/network/radio_socket.cpp
   src/network/scorpio_udp.cpp
   src/network/serial_framing.cpp
+  src/network/uart_radio_socket.cpp
   src/network/udp.cpp
 )
 target_link_libraries(network fmt::fmt)
@@ -201,6 +202,7 @@ if(BUILD_TESTING)
     network/test_scorpio_udp_mock.cpp
     network/test_serial_framing.cpp
     network/test_types.cpp
+    network/test_uart_radio_socket.cpp
     network/test_udp.cpp
     ros/test_ros_utils.cpp
     ros/test_ros_variable.cpp
