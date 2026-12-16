@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,11 +24,13 @@
 // ScorpioUdp over a socket it is given. This is the production library with the production clock: only the socket
 // differs, the way another kind of link (e.g. a radio) would plug in.
 
+using scorpio_utils::network::Code;
 using scorpio_utils::network::DatagramSocket;
 using scorpio_utils::network::localhost;
 using scorpio_utils::network::Port;
 using scorpio_utils::network::ScorpioUdp;
 using scorpio_utils::network::ScorpioUdpConnection;
+using scorpio_utils::network::ScorpioUdpSettings;
 using scorpio_utils::network::ScorpioUdpStream;
 
 [[maybe_unused]] static auto* const scorpio_udp_threads_environment =
@@ -766,6 +769,123 @@ TEST_F(ScorpioUdpInjection, LoggersAreReplacedWhileInUse) {
     }
   }
   EXPECT_GT(messages->load(std::memory_order_relaxed), 0u);
+}
+
+// Settings of the application. Times are far from the defaults, so a place that still uses a macro shows.
+
+static constexpr int64_t MS = 1'000'000;
+
+static ScorpioUdpSettings settings_with(const std::function<void(ScorpioUdpSettings&)>& change) {
+  ScorpioUdpSettings settings;
+  change(settings);
+  return settings;
+}
+
+TEST_F(ScorpioUdpInjection, DefaultSettingsAreTheMacros) {
+  const ScorpioUdpSettings settings;
+  EXPECT_EQ(settings.heartbeat_period, SCU_UDP_HEARTBEAT_PERIOD);
+  EXPECT_EQ(settings.resend_interval, SCU_UDP_RESEND_INTERVAL);
+  EXPECT_EQ(settings.timeout, SCU_UDP_TIMEOUT);
+  EXPECT_EQ(settings.create_retry_period, SCU_UDP_CREATE_RETRY_PERIOD);
+  EXPECT_TRUE(ScorpioUdp::create(MemorySocket::create_pair().first)->set_settings(settings).is_ok());
+}
+
+TEST_F(ScorpioUdpInjection, RejectsSettingsThatCannotWork) {
+  const auto scorpio_udp = ScorpioUdp::create(MemorySocket::create_pair().first);
+  const auto rejected = [&](const std::string& name, const std::function<void(ScorpioUdpSettings&)>& change) {
+      const auto result = scorpio_udp->set_settings(settings_with(change));
+      ASSERT_TRUE(result.is_err()) << name;
+      EXPECT_NE(result.err_value().find(name), std::string::npos) << result.err_value();
+    };
+  for (const int64_t value : { int64_t{ 0 }, int64_t{ -1 } }) {
+    rejected("heartbeat_period", [&](auto& settings) { settings.heartbeat_period = value; });
+    rejected("resend_interval", [&](auto& settings) { settings.resend_interval = value; });
+    rejected("timeout", [&](auto& settings) { settings.timeout = value; });
+    rejected("create_retry_period", [&](auto& settings) { settings.create_retry_period = value; });
+  }
+  // A few lost heartbeats must not end a connection
+  rejected("heartbeat_period", [](auto& settings) { settings.heartbeat_period = settings.timeout / 4 + 1; });
+  EXPECT_TRUE(scorpio_udp->set_settings(settings_with([](auto& settings) {
+      settings.heartbeat_period = settings.timeout / 4;
+  })).is_ok());
+}
+
+TEST_F(ScorpioUdpInjection, SettingsCannotChangeAfterStart) {
+  const auto scorpio_udp = ScorpioUdp::create(MemorySocket::create_pair().first);
+  ASSERT_TRUE(scorpio_udp->start());
+  EXPECT_TRUE(scorpio_udp->set_settings({ }).is_err());
+}
+
+TEST_F(ScorpioUdpInjection, HeartbeatPeriodIsConfigurable) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_TRUE(link.client->set_settings(settings_with([](auto& settings) {
+      settings.heartbeat_period = 250 * MS;
+  })).is_ok());
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+  const auto client_before = link.client_connection->send_heartbeat_count();
+  const auto server_before = link.server_connection->send_heartbeat_count();
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+  const auto client_count = link.client_connection->send_heartbeat_count() - client_before;
+  // 8 in 2 s. Fewer on a busy machine, never more than one extra.
+  EXPECT_GE(client_count, 4u);
+  EXPECT_LE(client_count, 9u);
+  EXPECT_GT(link.server_connection->send_heartbeat_count() - server_before, 2 * client_count)
+    << "The other side keeps its own period";
+}
+
+TEST_F(ScorpioUdpInjection, ResendIntervalIsConfigurable) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_TRUE(link.client->set_settings(settings_with([](auto& settings) {
+      settings.resend_interval = 600 * MS;
+  })).is_ok());
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+  client_socket->drop_every(1);
+  ASSERT_TRUE(link.client_stream->send({ 1, 2, 3 }).is_ok());
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+
+  std::vector<std::chrono::steady_clock::time_point> times;
+  for (const auto& packet : client_socket->history()) {
+    if (Code(packet.data.at(0)).get_command() == Code::STREAM_DATA) {
+      times.push_back(packet.time);
+    }
+  }
+  ASSERT_GE(times.size(), 3u) << "The packet was not sent again";
+  for (size_t i = 1; i < times.size(); ++i) {
+    // The clock of ScorpioUdp moves in steps of 25 ms
+    EXPECT_GE(times[i] - times[i - 1], std::chrono::milliseconds(500));
+  }
+}
+
+TEST_F(ScorpioUdpInjection, TimeoutIsConfigurable) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_TRUE(link.client->set_settings(settings_with([](auto& settings) {
+      settings.timeout = 1500 * MS;
+  })).is_ok());
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+  server_socket->drop_every(1);
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(wait_until([&] { return link.client_connection->is_panic(); }, std::chrono::milliseconds(4000)));
+  EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(1200));
+  EXPECT_NE(link.client_connection->panic_message()->find("1.5 seconds"), std::string::npos)
+    << *link.client_connection->panic_message();
+}
+
+TEST_F(ScorpioUdpInjection, CreateRetryPeriodIsConfigurable) {
+  const auto [client_socket, server_socket] = MemorySocket::create_pair();
+  Link link{ ScorpioUdp::create(client_socket), ScorpioUdp::create(server_socket), { }, { }, { }, { } };
+  ASSERT_TRUE(link.client->set_settings(settings_with([](auto& settings) {
+      settings.create_retry_period = 500 * MS;
+  })).is_ok());
+  ASSERT_NO_FATAL_FAILURE(link.establish());
+  server_socket->drop_every(1);
+  const auto stream =
+    link.client_connection->create_stream(2, { 0, ScorpioUdpStream::StreamQoS::Reliability::RELIABLE_ORDERED });
+  ASSERT_TRUE(stream);
+  EXPECT_TRUE(wait_until([&] { return stream->is_panic(); }, std::chrono::milliseconds(3000)));
+  EXPECT_TRUE(link.client_connection->is_alive());
 }
 
 TEST_F(ScorpioUdpInjection, PanickedCannotBeUsedAgain) {
