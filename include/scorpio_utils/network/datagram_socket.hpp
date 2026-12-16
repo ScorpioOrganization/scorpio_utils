@@ -26,6 +26,9 @@
 #include "scorpio_utils/network/ip.hpp"
 #include "scorpio_utils/types.hpp"
 
+// The largest packet of ScorpioUdp: what it can receive, and what it sends unless the application chooses less
+#define SCU_UDP_MAX_PACKET_SIZE (512)
+
 namespace scorpio_utils::network {
 struct UdpMessageInfo {
   size_t byte_count;
@@ -39,8 +42,10 @@ struct UdpMessageInfo {
  * hand the object to `ScorpioUdp::create(socket, logger)`.
  *
  * What ScorpioUdp relies on:
- * - A datagram may be lost, duplicated or reordered, but never arrives truncated, merged or corrupted. Datagrams of up
- *   to SCU_UDP_MAX_PACKET_SIZE bytes must fit: a link with smaller frames splits and joins them itself.
+ * - A datagram may be lost, duplicated or reordered, but never arrives truncated, merged or corrupted. An
+ *   implementation never splits or joins datagrams to fit its link: ScorpioUdp splits messages into datagrams of at most
+ *   `ScorpioUdpSettings::max_packet_size` bytes, which the application chooses and which is never more than
+ *   `max_datagram_size()`.
  * - `receive()` runs on one thread and `send()` on another, while any thread may call the other functions, except
  *   `open()`, which comes first. `bind()` in particular is called while `receive()` already waits, so it must not need
  *   a lock that `receive()` holds meanwhile.
@@ -57,6 +62,12 @@ public:
 
   virtual bool is_open() const noexcept = 0;
   virtual bool is_bound() const noexcept = 0;
+
+  /// The largest datagram `send()` can carry. Known before `open()` and the same for the life of the socket: ScorpioUdp
+  /// compares it with the packet size the application asks for.
+  virtual size_t max_datagram_size() const noexcept {
+    return SCU_UDP_MAX_PACKET_SIZE;
+  }
 
   /**
    * Makes the socket ready to send and receive.

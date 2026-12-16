@@ -56,11 +56,12 @@ struct PanicException : public std::exception { };
 
 // Packets a message of data_size bytes is split into: at least one, an empty message is one packet without payload
 // (and takes one sequence number like any other packet)
-SCU_HOT SCU_CONST_FUNC constexpr size_t packets_count(size_t data_size, size_t header_without_frames_left) {
+SCU_HOT SCU_CONST_FUNC constexpr size_t packets_count(
+  size_t data_size, size_t header_without_frames_left, size_t max_packet_size) {
   size_t packets = 1;
-  if (data_size > (SCU_UDP_MAX_PACKET_SIZE - header_without_frames_left)) {
-    data_size -= (SCU_UDP_MAX_PACKET_SIZE - header_without_frames_left);
-    auto packet_size = (SCU_UDP_MAX_PACKET_SIZE - header_without_frames_left - sizeof(FramesLeft));
+  if (data_size > (max_packet_size - header_without_frames_left)) {
+    data_size -= (max_packet_size - header_without_frames_left);
+    auto packet_size = (max_packet_size - header_without_frames_left - sizeof(FramesLeft));
     packets += data_size / packet_size;
     packets += SCU_AS(size_t, (data_size % packet_size) != 0);
   }
@@ -76,10 +77,11 @@ SCU_CONST_FUNC constexpr size_t calculate_header_without_frames_left_size(Code c
 constexpr size_t MAX_MESSAGE_PACKETS = 65537;
 
 // Packets generate_packets() emits for a message of data_size bytes
-SCU_CONST_FUNC constexpr size_t message_packets_count(Code code, size_t data_size, bool with_epoch) {
+SCU_CONST_FUNC constexpr size_t message_packets_count(
+  Code code, size_t data_size, bool with_epoch, size_t max_packet_size) {
   const auto header_without_frames_left = calculate_header_without_frames_left_size(code) +
     (with_epoch ? sizeof(StreamEpoch) : 0);
-  return packets_count(data_size, header_without_frames_left);
+  return packets_count(data_size, header_without_frames_left, max_packet_size);
 }
 
 SCU_HOT SCU_PURE static scorpio_utils::Expected<MessageHeader, std::string> parse_header(
@@ -339,6 +341,11 @@ bool ScorpioUdp::stop() {
   return true;
 }
 
+static std::string packet_size_error(size_t max_packet_size, size_t max_datagram_size) {
+  return fmt::format("max_packet_size is {} bytes, but the socket carries at most {}", max_packet_size,
+    max_datagram_size);
+}
+
 Expected<Success, std::string> ScorpioUdp::set_settings(const ScorpioUdpSettings& settings) {
   if (_started.load(std::memory_order_relaxed)) {
     return Unexpected("The settings cannot change after start()"s);
@@ -360,6 +367,13 @@ Expected<Success, std::string> ScorpioUdp::set_settings(const ScorpioUdpSettings
       "connection",
       settings.heartbeat_period, settings.timeout));
   }
+  if (settings.max_packet_size < SCU_UDP_MIN_PACKET_SIZE || settings.max_packet_size > SCU_UDP_MAX_PACKET_SIZE) {
+    return Unexpected(fmt::format("max_packet_size has to be {} to {} bytes, got {}",
+      SCU_UDP_MIN_PACKET_SIZE, SCU_UDP_MAX_PACKET_SIZE, settings.max_packet_size));
+  }
+  if (settings.max_packet_size > _socket->max_datagram_size()) {
+    return Unexpected(packet_size_error(settings.max_packet_size, _socket->max_datagram_size()));
+  }
   _settings = settings;
   return Success::instance();
 }
@@ -370,6 +384,11 @@ bool ScorpioUdp::start() {
   }
   _stop.store(false, std::memory_order_relaxed);
   SCU_LOG_INFO(_logger, "ScorpioUdp starting");
+  if (SCU_UNLIKELY(_settings.max_packet_size > _socket->max_datagram_size())) {
+    // The application did not call set_settings(), the default does not fit every socket
+    fail(packet_size_error(_settings.max_packet_size, _socket->max_datagram_size()));
+    return false;
+  }
   auto opened = _socket->open();
   if (SCU_UNLIKELY(opened.is_err())) {
     // Not panic(): this is the thread of the application, where nothing catches what panic() throws
@@ -486,9 +505,9 @@ void ScorpioUdp::sender_thread() {
       }
       sleep = busy_sleep;
       auto& msg = *msg_opt;
-      SCU_ASSERT(msg.data.size() <= SCU_UDP_MAX_PACKET_SIZE,
+      SCU_ASSERT(msg.data.size() <= _settings.max_packet_size,
         "UDP message size is too large (" << msg.data.size()
-                                          << " bytes), max is " << SCU_UDP_MAX_PACKET_SIZE << " bytes");
+                                          << " bytes), max is " << _settings.max_packet_size << " bytes");
       if (SCU_UNLIKELY(!_socket->is_open())) {
         panic("Socket is not open");
       }
@@ -891,11 +910,12 @@ SCU_HOT std::optional<std::pair<size_t, std::vector<std::vector<uint8_t>>>> gene
   std::atomic<size_t>& sequence_number,
   scorpio_utils::network::Code code,
   const std::vector<uint8_t>& data,
-  const std::optional<StreamEpoch> stream_epoch) {
+  const std::optional<StreamEpoch> stream_epoch,
+  const size_t max_packet_size) {
   using scorpio_utils::network::host_to_network;
   const auto header_without_frames_left_size = calculate_header_without_frames_left_size(code) +
     (sizeof(StreamEpoch) * SCU_AS(size_t, stream_epoch.has_value()));
-  const auto packets_to_send = packets_count(data.size(), header_without_frames_left_size);
+  const auto packets_to_send = packets_count(data.size(), header_without_frames_left_size, max_packet_size);
   if (SCU_UNLIKELY(packets_to_send > MAX_MESSAGE_PACKETS)) {
     return std::nullopt;
   }
@@ -925,11 +945,11 @@ SCU_HOT std::optional<std::pair<size_t, std::vector<std::vector<uint8_t>>>> gene
           "Failed to convert sequence number to network format");
       }
     };
-  const auto packet_size_without_frames_left = SCU_UDP_MAX_PACKET_SIZE - header_without_frames_left_size;
+  const auto packet_size_without_frames_left = max_packet_size - header_without_frames_left_size;
   const auto packet_size_with_frames_left = packet_size_without_frames_left - sizeof(FramesLeft);
   size_t current = 0;
   while (data.size() - current > packet_size_without_frames_left) {
-    packets.back().resize(SCU_UDP_MAX_PACKET_SIZE);
+    packets.back().resize(max_packet_size);
     generate_header();
     // Packets after the next one. Minus 1, so a message that fills its packets to the last byte does not announce one
     // too many.
@@ -971,7 +991,8 @@ bool ScorpioUdp::send(
   Port remote_port,
   const std::vector<uint8_t>& data
 ) {
-  auto packets = generate_packets(stream_number, sequence_number, code, data, std::nullopt);
+  auto packets = generate_packets(stream_number, sequence_number, code, data, std::nullopt,
+      _settings.max_packet_size);
   if (SCU_UNLIKELY(!packets.has_value())) {
     return false;
   }
@@ -1640,7 +1661,7 @@ void ScorpioUdpConnection::send_heartbeat() {
     }
   }
   std::vector<uint8_t> heartbeat_data;
-  constexpr size_t packet_size = SCU_UDP_MAX_PACKET_SIZE - calculate_header_without_frames_left_size(Code::HEARTBEAT);
+  const size_t packet_size = settings().max_packet_size - calculate_header_without_frames_left_size(Code::HEARTBEAT);
   heartbeat_data.reserve(packet_size);
   // Every heartbeat leads with the connection id so the peer can drop heartbeats
   // meant for a stale connection incarnation (mirrors CONNECT/CREATE_STREAM/...).
@@ -1891,7 +1912,8 @@ auto ScorpioUdpConnection::generate_packets(
         sequence_number ? sequence_number->get() : _sequence_number,
         code,
         data,
-        stream_epoch);
+        stream_epoch,
+        settings().max_packet_size);
 }
 
 bool ScorpioUdpConnection::send(
@@ -2139,7 +2161,8 @@ SCU_HOT Expected<Success, StreamSendError> ScorpioUdpStream::send(Code code, con
   }
   const bool reliable = _stream_qos.is_reliable();
   const bool with_epoch = reliable && code == Code::STREAM_DATA;
-  const auto packets_needed = message_packets_count(code, data.size(), with_epoch);
+  const auto packets_needed = message_packets_count(code, data.size(), with_epoch,
+      _parent_raw->settings().max_packet_size);
   if (SCU_UNLIKELY(packets_needed > MAX_MESSAGE_PACKETS || (reliable && packets_needed > _sent_history.size()))) {
     // Returned, not logged above DEBUG: the caller decides what a dropped message means
     SCU_LOG_DEBUG(_logger, "Message of {} bytes ({} packets) is too large for stream {} (history of {} packets)",
@@ -2477,7 +2500,8 @@ bool ScorpioUdpStream::is_send_buffer_full(size_t bytes) const noexcept {
   if (!_stream_qos.is_reliable()) {
     return false;
   }
-  const auto packets_needed = message_packets_count(Code::STREAM_DATA, bytes, true);
+  const auto packets_needed = message_packets_count(Code::STREAM_DATA, bytes, true,
+      _parent_raw->settings().max_packet_size);
   if (packets_needed > MAX_MESSAGE_PACKETS || packets_needed > _sent_history.size()) {
     // send() rejects it as MESSAGE_TOO_LARGE, waiting would not help
     return false;
@@ -2508,24 +2532,25 @@ size_t ScorpioUdpStream::get_packet_number(const SeqNumber v) noexcept {
 }
 
 bool ScorpioUdpStream::append_heartbeat_data(std::vector<uint8_t>& heartbeat_data) const {
-  constexpr size_t packet_size = SCU_UDP_MAX_PACKET_SIZE - calculate_header_without_frames_left_size(Code::HEARTBEAT);
-  // The connection id sits at the front of every heartbeat, so a single stream
-  // block must fit in what remains after it (keeps the forced first block <= 512).
-  constexpr size_t stream_region = packet_size - sizeof(ConnectionId);
   constexpr size_t prefix_size = sizeof(StreamNumber) + sizeof(StreamEpoch) + 1;
-  static_assert(stream_region >= prefix_size + sizeof(SeqNumber),
-    "Packet size is too small to fit any heartbeat data");
-  constexpr size_t max_required_size = prefix_size + ((stream_region - prefix_size - sizeof(SeqNumber)) & ~1ul) +
-    sizeof(SeqNumber);
-  static_assert(max_required_size >= prefix_size + sizeof(SeqNumber),
-    "Max required size is too small to fit any heartbeat data");
+  constexpr size_t range_size = 2 * sizeof(SeqNumber);
+  static_assert(SCU_UDP_MIN_PACKET_SIZE >= calculate_header_without_frames_left_size(Code::HEARTBEAT) +
+    sizeof(ConnectionId) + prefix_size + sizeof(SeqNumber), "Packet size is too small to fit any heartbeat data");
+  const size_t packet_size = _parent_raw->settings().max_packet_size -
+    calculate_header_without_frames_left_size(Code::HEARTBEAT);
+  // The connection id sits at the front of every heartbeat, so a single stream
+  // block must fit in what remains after it (the first block is always appended).
+  const size_t stream_region = packet_size - sizeof(ConnectionId);
+  // Whole ranges only: the peer would read anything after the last one as another block
+  const size_t max_required_size = prefix_size + sizeof(SeqNumber) +
+    (stream_region - prefix_size - sizeof(SeqNumber)) / range_size * range_size;
 
   if (!_stream_qos.is_reliable()) {
     return true;
   }
   const auto contained = _orderer.get_contained();
   const auto required_size = std::min(
-    prefix_size + contained.size() * 2 * sizeof(SeqNumber) - sizeof(SeqNumber), max_required_size);
+    prefix_size + contained.size() * range_size - sizeof(SeqNumber), max_required_size);
   // heartbeat_data always leads with the connection id, so "no stream blocks yet"
   // is size == sizeof(ConnectionId), not empty. The first block is force-appended.
   if (heartbeat_data.size() > sizeof(ConnectionId) && heartbeat_data.size() + required_size > packet_size) {
@@ -2539,7 +2564,7 @@ bool ScorpioUdpStream::append_heartbeat_data(std::vector<uint8_t>& heartbeat_dat
   SCU_DO_AND_ASSERT(host_to_network<StreamEpoch>(_stream_epoch, heartbeat_data, pos),
     "Failed to convert stream epoch to network format");
   const auto contained_count =
-    std::min(contained.size() - 1, (max_required_size - prefix_size - sizeof(SeqNumber)) / (2 * sizeof(SeqNumber)));
+    std::min(contained.size() - 1, (max_required_size - prefix_size - sizeof(SeqNumber)) / range_size);
   heartbeat_data[pos++] = AS_BYTE(contained_count);
   SCU_DO_AND_ASSERT(host_to_network(SCU_AS(SeqNumber, contained[0].second), heartbeat_data, pos),
     "Failed to convert sequence number to network format");
