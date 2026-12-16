@@ -301,3 +301,31 @@ TEST(UdpSocket, CloseWhileAnotherThreadSends) {
   }
   EXPECT_EQ(open_descriptor_count(), descriptors);
 }
+
+TEST(UdpSocket, ReceiveTimeout) {
+  using scorpio_utils::network::localhost;
+  scorpio_utils::network::UdpSocket socket;
+  EXPECT_TRUE(socket.set_receive_timeout(1'000'000).is_err()) << "Not open";
+  ASSERT_TRUE(socket.open().is_ok());
+  ASSERT_TRUE(socket.bind(localhost, 14360).is_ok());
+  uint8_t buffer[512];
+  const auto waited = [&] {
+      const auto start = std::chrono::steady_clock::now();
+      const auto result = socket.receive(buffer, sizeof(buffer));
+      EXPECT_TRUE(result.is_ok());
+      EXPECT_EQ(result.ok_value().byte_count, 0u);
+      return std::chrono::steady_clock::now() - start;
+    };
+  ASSERT_TRUE(socket.set_receive_timeout(1'200'000'000).is_ok());
+  EXPECT_GE(waited(), std::chrono::milliseconds(1100));
+  ASSERT_TRUE(socket.set_receive_timeout(20'000'000).is_ok());
+  EXPECT_LT(waited(), std::chrono::milliseconds(1000));
+  // To the operating system 0 us means forever
+  ASSERT_TRUE(socket.set_receive_timeout(1).is_ok());
+  EXPECT_LT(waited(), std::chrono::milliseconds(1000));
+
+  ASSERT_TRUE(socket.send(buffer, 5, localhost, 14360).is_ok());
+  const auto result = socket.receive(buffer, sizeof(buffer));
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(result.ok_value().byte_count, 5u);
+}

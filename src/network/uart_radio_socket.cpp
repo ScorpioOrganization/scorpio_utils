@@ -118,8 +118,8 @@ Expected<Success, std::string> UartRadioSocket::configure_port() {
 
   const auto speed = speed_of(_config.baud_rate);
   if (!speed) {
-    return Unexpected(fmt::format("baud_rate {} of the radio socket is not one of 57600, 115200, 230400, 460800, 921600",
-      _config.baud_rate));
+    return Unexpected(fmt::format(
+      "baud_rate {} of the radio socket is not one of 57600, 115200, 230400, 460800 and 921600", _config.baud_rate));
   }
   termios attributes;
   if (::tcgetattr(_fd, &attributes) != 0) {
