@@ -903,7 +903,10 @@ SCU_HOT std::optional<std::pair<size_t, std::vector<std::vector<uint8_t>>>> gene
   while (data.size() - current > packet_size_without_frames_left) {
     packets.back().resize(SCU_UDP_MAX_PACKET_SIZE);
     generate_header();
-    size_t frames_left = (data.size() - current - packet_size_without_frames_left) / packet_size_with_frames_left;
+    // Packets after this one, minus one. What does not fit the last packet is never 0 here (loop condition), the - 1
+    // keeps a last packet filled to the last byte from counting as one packet more.
+    const size_t frames_left =
+      (data.size() - current - packet_size_without_frames_left - 1) / packet_size_with_frames_left;
     if (!host_to_network(static_cast<decltype(MessageHeader::frames_left)::value_type>(frames_left), packets.back(),
       packet_pos)) {
       // panic("Failed to convert frames left to network format");

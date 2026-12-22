@@ -3217,6 +3217,35 @@ TEST(ScorpioUdpPackets, empty_message_takes_one_sequence_number) {
   EXPECT_EQ(sequence_number.load(), 7u);
 }
 
+// FramesLeft of a fragment is the number of fragments after it, minus one. The unreliable receiver panics the stream
+// when it is anything else.
+static void expect_consistent_frames_left(size_t message_size, std::optional<StreamEpoch> stream_epoch) {
+  constexpr size_t kFramesLeftOffset =
+    sizeof(scorpio_utils::network::CodeType) + sizeof(StreamNumber) + sizeof(SeqNumber);
+  const auto packets = generate_all_packets(
+    Code::STREAM_DATA, std::vector<uint8_t>(message_size, 0x5A), 0, StreamNumber{ 1 }, stream_epoch);
+  for (size_t i = 0; i + 1 < packets.size(); ++i) {
+    const auto frames_left = static_cast<size_t>(
+      (packets[i][kFramesLeftOffset] << 8) | packets[i][kFramesLeftOffset + 1]);
+    ASSERT_EQ(frames_left, packets.size() - i - 2)
+      << "Fragment " << i << " of " << packets.size() << ", message of " << message_size << " bytes, "
+      << (stream_epoch.has_value() ? "reliable" : "unreliable") << " stream";
+  }
+}
+
+TEST(ScorpioUdpPackets, frames_left_matches_the_fragments_that_follow) {
+  // Up to 5 fragments, so every way the last one can be filled comes up several times
+  for (size_t size = 0; size <= 2100; ++size) {
+    ASSERT_NO_FATAL_FAILURE(expect_consistent_frames_left(size, std::nullopt));
+    ASSERT_NO_FATAL_FAILURE(expect_consistent_frames_left(size, TEST_STREAM_EPOCH));
+  }
+}
+
+TEST(ScorpioUdpPackets, frames_left_of_the_largest_message_fits_its_field) {
+  // 65537 fragments, the last one full: the first fragment carries the largest FramesLeft there is, 65535
+  ASSERT_NO_FATAL_FAILURE(expect_consistent_frames_left(505 + 65536 * 503, std::nullopt));
+}
+
 TEST_F(ScorpioUdpTester, reliable_stream_empty_message_takes_its_own_seq) {
   std::vector<EventQueueItem> events;
   auto connection_handle = create_connection(events);
@@ -3341,6 +3370,29 @@ TEST_F(ScorpioUdpTester, unreliable_stream_fragments_reassembled_out_of_order) {
       packets[idx]) });
   }
   events.push_back({ WHERE, 0, stream_handle->stream_receive(payload) });
+  close_connection(events, connection_handle);
+  execute_test(events);
+}
+
+// Messages that fill their last fragment to the last byte used to announce one fragment too many: the receiver lost
+// them and panicked the stream
+TEST_F(ScorpioUdpTester, unreliable_stream_delivers_messages_with_full_last_fragment) {
+  std::vector<EventQueueItem> events;
+  auto connection_handle = create_connection(events);
+  auto stream_handle = establish_incoming_unreliable_stream(events, connection_handle, 2);
+  SeqNumber seq = 0;
+  // 503 payload bytes per fragment, 505 in the last one: 2, 3 and 4 fragments
+  for (size_t size : { 503u + 505u, 2u * 503u + 505u, 3u * 503u + 505u }) {
+    const auto payload = payload_of_size(size);
+    const auto packets = generate_all_packets(Code::STREAM_DATA, payload, seq, 2);
+    ASSERT_EQ(packets.back().size(), SCU_AS(size_t, SCU_UDP_MAX_PACKET_SIZE));
+    for (const auto& packet : packets) {
+      events.push_back({ WHERE, 0, std::make_unique<SendPacket>(Ipv4(127, 0, 0, 1), 12345, packet) });
+    }
+    seq += static_cast<SeqNumber>(packets.size());
+    events.push_back({ WHERE, 0, stream_handle->stream_receive(payload) });
+    events.push_back({ WHERE, 0, stream_handle->stream_is_panic(false) });
+  }
   close_connection(events, connection_handle);
   execute_test(events);
 }
