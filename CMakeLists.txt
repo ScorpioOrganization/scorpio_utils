@@ -64,8 +64,12 @@ add_library(string_utils SHARED
 )
 
 add_library(network SHARED
+  src/network/ethernet_radio_socket.cpp
   src/network/ip.cpp
+  src/network/radio_socket.cpp
   src/network/scorpio_udp.cpp
+  src/network/serial_framing.cpp
+  src/network/uart_radio_socket.cpp
   src/network/udp.cpp
 )
 target_link_libraries(network fmt::fmt)
@@ -192,11 +196,16 @@ if(BUILD_TESTING)
     geometry/test_quaternion.cpp
     geometry/test_utils.cpp
     gps/test_localization_converter.cpp
+    network/test_ethernet_radio_socket.cpp
     network/test_orderer.cpp
+    network/test_radio_link.cpp
+    network/test_radio_socket.cpp
     network/test_scorpio_udp.cpp
     network/test_scorpio_udp_injection.cpp
     network/test_scorpio_udp_mock.cpp
+    network/test_serial_framing.cpp
     network/test_types.cpp
+    network/test_uart_radio_socket.cpp
     network/test_udp.cpp
     ros/test_ros_utils.cpp
     ros/test_ros_variable.cpp
@@ -252,6 +261,9 @@ if(BUILD_TESTING)
     ament_target_dependencies(${TEST_NAME} rclcpp std_msgs)
     scu_sanitize_test(${TEST_NAME})
   endforeach()
+
+  # A link as slow as a radio takes its time (~40s)
+  set_tests_properties(test_radio_link PROPERTIES TIMEOUT 180)
 
   # Real-socket integration suite runs 6 sleep-dominated cases sequentially (~60s),
   # right on the ament_add_gtest 60s default. Give it a generous budget.

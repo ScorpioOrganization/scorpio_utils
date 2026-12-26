@@ -36,7 +36,8 @@
 #include "scorpio_utils/testing/mock_time_provider.hpp"
 #endif
 
-#define SCU_UDP_MAX_PACKET_SIZE (512)
+// The smallest packet size an application can choose. Control packets have to fit, they are never split.
+#define SCU_UDP_MIN_PACKET_SIZE (64)
 #ifndef SCU_UDP_QOS_DEPTH_SAFETY_BUFFER
 #define SCU_UDP_QOS_DEPTH_SAFETY_BUFFER (4096)
 #endif
@@ -209,6 +210,31 @@ class ScorpioUdp;
 class ScorpioUdpConnection;
 class ScorpioUdpStream;
 
+/**
+ * What an application can adapt to its link, see `ScorpioUdp::set_settings()`. The defaults suit a local network. A slow
+ * link (e.g. a radio) needs longer times, heartbeats alone can fill it otherwise. The times are in nanoseconds and as
+ * coarse as the clock of ScorpioUdp, which moves in steps of SCU_UDP_HEARTBEAT_PERIOD / 2. Nothing of this goes on the
+ * wire, so the two sides may differ.
+ */
+struct ScorpioUdpSettings {
+  /// Time between two heartbeats of a connection. They keep it alive and acknowledge what its reliable streams got,
+  /// so this is also how long a lost packet goes unnoticed. CONNECT and CREATE_STREAM are repeated this often too.
+  int64_t heartbeat_period = SCU_UDP_HEARTBEAT_PERIOD;
+  /// Shortest time between two transmissions of the same packet. Has to be longer than a packet and its acknowledgement
+  /// take (the heartbeat period of the peer included), or packets are sent again that were never lost.
+  int64_t resend_interval = SCU_UDP_RESEND_INTERVAL;
+  /// A connection that receives nothing for this long fails, and so does a reliable stream without acknowledgements, or
+  /// one whose closing the peer does not answer. Should exceed several heartbeat periods of the peer.
+  int64_t timeout = SCU_UDP_TIMEOUT;
+  /// A stream the peer has not accepted within this time fails
+  int64_t create_retry_period = SCU_UDP_CREATE_RETRY_PERIOD;
+  /// The largest packet this side sends, in bytes, from SCU_UDP_MIN_PACKET_SIZE to SCU_UDP_MAX_PACKET_SIZE and at most
+  /// what the socket can carry (`DatagramSocket::max_datagram_size()`). Larger messages are split into several packets.
+  /// An unreliable message is lost when one of its packets is, so keep those within one packet on a link that loses
+  /// many. Receiving always works up to SCU_UDP_MAX_PACKET_SIZE.
+  size_t max_packet_size = SCU_UDP_MAX_PACKET_SIZE;
+};
+
 /// Why ScorpioUdpStream::send() did not send a message
 enum class StreamSendError : uint8_t {
   /// The stream is not CREATED (nothing sent, no panic)
@@ -288,7 +314,7 @@ private:
   // Retransmission history entry. The sequence number is stored so a slot whose
   // seq was already allocated but not yet written (or that was recycled by ring
   // wrap-around) is never mistaken for the requested packet. The last send time
-  // throttles retransmissions to SCU_UDP_RESEND_INTERVAL per packet.
+  // throttles retransmissions, see ScorpioUdpSettings::resend_interval.
   struct SentPacket {
     std::vector<uint8_t> data;
     size_t seq;
@@ -328,7 +354,7 @@ private:
   std::map<size_t, int64_t> _stuck_resend_since;
   std::atomic<int64_t> _last_heartbeat_time;
   // When the CLOSING state was entered; a stream stuck in CLOSING for longer than
-  // SCU_UDP_TIMEOUT is failed so it stops pinning its stream number forever.
+  // ScorpioUdpSettings::timeout is failed so it stops pinning its stream number forever.
   std::atomic<int64_t> _closing_since;
   // Drop/loss diagnostics: retransmissions of already-received data (reliable path:
   // Orderer TOO_OLD/ALREADY_PRESENT; unreliable path: duplicate fragment), heartbeat
@@ -527,6 +553,8 @@ private:
   // (the masks, _stream_exists), because the ones still in here are destroyed together with the connection.
   threading::Channel<std::shared_ptr<ScorpioUdpStream>, SCU_UDP_ACCEPT_QUEUE_SIZE> _new_streams;
   std::thread _processing_thread;
+  // Of the ScorpioUdp, for this class and its streams
+  const ScorpioUdpSettings& settings() const noexcept;
   bool connected();
   std::shared_ptr<ScorpioUdpStream> get_stream(StreamNumber);
   void handle_new_packet(const MessageHeader& header, UdpData&& data);
@@ -738,6 +766,9 @@ class ScorpioUdp : public std::enable_shared_from_this<ScorpioUdp> {
   threading::Channel<UdpData, 1024 * 16> _receiver_channel;
   threading::Channel<std::weak_ptr<ScorpioUdpConnection>> _awaiting_connections_channel;
   std::atomic<bool> _started{ false };
+  // Does not change after start(), so every thread may read it. Initialized here and not by the constructors, because
+  // the tests of scorpio_bridge define those themselves.
+  ScorpioUdpSettings _settings;
   // Filled by start(), joined by the destructor and by nothing else: a thread that waits for the others can deadlock
   std::vector<std::thread> _threads;
   // Set by the destructor: the sender thread ends once its control queue is empty, and reports that it has ended
@@ -841,6 +872,12 @@ public:
   ~ScorpioUdp();
 
   /**
+   * Adapts this side to its link. Call it before `start()` and on the same thread.
+   * \return An error that says which value cannot work, or that it is too late. The settings stay as they were then.
+   */
+  Expected<Success, std::string> set_settings(const ScorpioUdpSettings& settings);
+
+  /**
    * Opens the socket and starts the threads. Works once: a panic (`is_panic()`) is final, create a new ScorpioUdp then.
    * \return false when it was started before, or when the socket could not be opened. The latter is a panic too:
    * `panic_message()` has the reason.
@@ -938,5 +975,6 @@ std::optional<std::pair<size_t, std::vector<std::vector<uint8_t>>>> generate_pac
   std::atomic<size_t>& sequence_number,
   scorpio_utils::network::Code code,
   const std::vector<uint8_t>& data,
-  std::optional<scorpio_utils::network::StreamEpoch> stream_epoch = std::nullopt);
+  std::optional<scorpio_utils::network::StreamEpoch> stream_epoch = std::nullopt,
+  size_t max_packet_size = SCU_UDP_MAX_PACKET_SIZE);
 #endif

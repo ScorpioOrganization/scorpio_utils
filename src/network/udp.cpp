@@ -3,9 +3,11 @@
 extern "C" {
   #include <netinet/in.h>
   #include <sys/socket.h>
+  #include <sys/time.h>
   #include <unistd.h>
 };
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -92,6 +94,22 @@ UdpSocket& UdpSocket::operator=(UdpSocket&& other) {
     _descriptor.store(other._descriptor.exchange(nullptr));
   }
   return *this;
+}
+
+Expected<Success, std::string> UdpSocket::set_receive_timeout(int64_t timeout) {
+  const auto descriptor = _descriptor.load();
+  if (SCU_UNLIKELY(!descriptor)) {
+    return Unexpected("Socket is not valid"s);
+  }
+  // Rounded up: 0 us means no timeout at all
+  const auto microseconds = std::max<int64_t>(1, timeout / 1'000 + (timeout % 1'000 > 0 ? 1 : 0));
+  struct timeval value;
+  value.tv_sec = SCU_AS(decltype(value.tv_sec), microseconds / 1'000'000);
+  value.tv_usec = SCU_AS(decltype(value.tv_usec), microseconds % 1'000'000);
+  if (::setsockopt(descriptor->fd, SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value)) != 0) {
+    return Unexpected("Failed to set the receive timeout: "s + std::strerror(errno));
+  }
+  return Success::instance();
 }
 
 SCU_HOT Expected<size_t, std::string> UdpSocket::send(

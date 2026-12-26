@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,7 +48,21 @@ class MemorySocket final : public scorpio_utils::network::DatagramSocket {
   std::atomic<bool> _is_bound{ false };
   std::atomic<size_t> _drop_every{ 0 };
   std::atomic<size_t> _dropped{ 0 };
+  std::atomic<size_t> _max_datagram_size{ SCU_UDP_MAX_PACKET_SIZE };
+  std::atomic<bool> _was_opened{ false };
+  std::atomic<uint32_t> _drop_percent{ 0 };
   size_t _sent = 0;  // Only used by the sending thread
+  std::mt19937 _random;  // The same
+
+public:
+  struct SentPacket {
+    std::chrono::steady_clock::time_point time;
+    std::vector<uint8_t> data;
+  };
+
+private:
+  mutable std::mutex _history_mutex;
+  std::vector<SentPacket> _history;
 
 public:
   MemorySocket(std::shared_ptr<Inbox> inbox, std::shared_ptr<Inbox> peer_inbox, Port port)
@@ -62,7 +78,22 @@ public:
 
   // Loses every n-th packet sent from now on, 0 loses none
   void drop_every(size_t n) { _drop_every.store(n); }
+  // Loses this share of the packets sent from now on, the same ones in every run. Unlike drop_every() it cannot hit the
+  // same packet again and again because the traffic repeats itself.
+  void drop_percent(uint32_t percent) { _drop_percent.store(percent); }
   size_t dropped() const { return _dropped.load(); }
+
+  // The largest datagram this socket says it can carry. Call it before anything else.
+  void set_max_datagram_size(size_t size) { _max_datagram_size.store(size); }
+
+  // True once open() worked, also after close()
+  bool was_opened() const { return _was_opened.load(); }
+
+  // Every packet sent so far, the lost ones too
+  std::vector<SentPacket> history() const {
+    std::lock_guard lock(_history_mutex);
+    return _history;
+  }
 
   // Makes open() fail with this error, std::nullopt makes it work again
   void fail_open(std::optional<std::string> error) {
@@ -102,12 +133,15 @@ public:
 
   bool is_bound() const noexcept override { return _is_bound.load(); }
 
+  size_t max_datagram_size() const noexcept override { return _max_datagram_size.load(); }
+
   Result<scorpio_utils::Success> open() override {
     std::lock_guard lock(_inbox->mutex);
     if (_inbox->open_error) {
       return scorpio_utils::Unexpected(std::string(*_inbox->open_error));
     }
     _inbox->open = true;
+    _was_opened.store(true);
     return scorpio_utils::Success();
   }
 
@@ -126,6 +160,9 @@ public:
   }
 
   Result<size_t> send(const uint8_t* data, size_t size, Ipv4, Port) override {
+    if (size > _max_datagram_size.load()) {
+      return scorpio_utils::Unexpected(std::string("Datagram is too large for this socket"));
+    }
     {
       std::unique_lock lock(_inbox->mutex);
       _inbox->sending = _inbox->block_send;
@@ -135,8 +172,13 @@ public:
         return scorpio_utils::Unexpected(std::string("Socket is closed"));
       }
     }
+    {
+      std::lock_guard lock(_history_mutex);
+      _history.push_back({ std::chrono::steady_clock::now(), std::vector<uint8_t>(data, data + size) });
+    }
     const auto drop_every = _drop_every.load();
-    if (drop_every != 0 && ++_sent % drop_every == 0) {
+    const auto drop_percent = _drop_percent.load();
+    if ((drop_every != 0 && ++_sent % drop_every == 0) || (drop_percent != 0 && _random() % 100 < drop_percent)) {
       _dropped.fetch_add(1);
       return size;
     }
